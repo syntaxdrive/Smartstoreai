@@ -1,12 +1,11 @@
 import { useState } from 'react';
 import { Lock, X } from 'lucide-react';
-import type { AuthSessionResponse, SubscriptionPlanId } from '../types';
 import { api } from '../lib/api';
 
 interface AuthModalProps {
   initialMode?: 'login' | 'register';
   onClose: () => void;
-  onAuthenticated: (session: AuthSessionResponse) => Promise<void>;
+  onAuthenticated: () => Promise<void>;
 }
 
 export function AuthModal({
@@ -22,29 +21,42 @@ export function AuthModal({
   const [location, setLocation] = useState('');
   const [ownerPhone, setOwnerPhone] = useState('+234');
   const [whatsappNumber, setWhatsappNumber] = useState('+234');
-  const [planId, setPlanId] = useState<SubscriptionPlanId>('starter');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [successMsg, setSuccessMsg] = useState('');
+  const [registrationPending, setRegistrationPending] = useState(false);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setErrorMsg('');
+    setSuccessMsg('');
     setSubmitting(true);
     try {
-      const session =
-        mode === 'login'
-          ? await api.login({ email, password })
-          : await api.register({
-              name,
-              email,
-              password,
-              shopName: shopName.trim() || undefined,
-              location: location.trim() || undefined,
-              ownerPhone: ownerPhone.trim() || undefined,
-              whatsappNumber: whatsappNumber.trim() || undefined,
-              planId,
-            });
-      await onAuthenticated(session);
+      if (mode === 'login') {
+        await api.login({ email, password });
+        await onAuthenticated();
+        onClose();
+        return;
+      }
+
+      const shopSetup = {
+        name: shopName.trim(),
+        location: location.trim(),
+        category: 'Supermarket & Provisions',
+        whatsappNumber: whatsappNumber.trim(),
+        ownerName: name.trim(),
+        ownerPhone: ownerPhone.trim(),
+      };
+      const { hasSession } = await api.register({ name, email, password });
+      api.savePendingShopSetup({ email: email.trim().toLowerCase(), shop: shopSetup });
+      if (!hasSession) {
+        setRegistrationPending(true);
+        setSuccessMsg(
+          'Your account was created. Follow the instructions from Supabase Auth, then sign in to finish setting up your shop.'
+        );
+        return;
+      }
+      await onAuthenticated();
       onClose();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Authentication failed.');
@@ -88,6 +100,8 @@ export function AuthModal({
             onClick={() => {
               setMode('register');
               setErrorMsg('');
+              setSuccessMsg('');
+              setRegistrationPending(false);
             }}
             className={`px-3 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap cursor-pointer ${
               mode === 'register'
@@ -102,6 +116,8 @@ export function AuthModal({
             onClick={() => {
               setMode('login');
               setErrorMsg('');
+              setSuccessMsg('');
+              setRegistrationPending(false);
             }}
             className={`px-3 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap cursor-pointer ${
               mode === 'login'
@@ -117,6 +133,11 @@ export function AuthModal({
           {errorMsg && (
             <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
               {errorMsg}
+            </p>
+          )}
+          {successMsg && (
+            <p className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
+              {successMsg}
             </p>
           )}
 
@@ -206,7 +227,7 @@ export function AuthModal({
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Shop WhatsApp Business line
+                    Shop WhatsApp Business number
                   </label>
                   <input
                     required
@@ -216,21 +237,12 @@ export function AuthModal({
                     placeholder="+2348091234567"
                     className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-600"
                   />
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    We’ll guide you through connecting it after your shop is created.
+                  </p>
                 </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Starting plan</label>
-                <select
-                  value={planId}
-                  onChange={(e) => setPlanId(e.target.value as SubscriptionPlanId)}
-                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-600"
-                >
-                  <option value="starter">Starter (₦5,000/mo)</option>
-                  <option value="growth">Growth (₦10,000/mo)</option>
-                  <option value="multi_branch">Multi-branch (₦25,000+/mo)</option>
-                </select>
-              </div>
             </div>
           )}
 
@@ -244,7 +256,7 @@ export function AuthModal({
             </button>
             <button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || registrationPending}
               className="px-4 py-2 text-xs font-semibold text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 disabled:opacity-50 cursor-pointer whitespace-nowrap"
             >
               {submitting

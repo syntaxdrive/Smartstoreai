@@ -17,7 +17,7 @@ interface OverviewViewProps {
   onNavigate: (
     tab: 'products' | 'pricing' | 'inventory' | 'staff' | 'activity' | 'whatsapp'
   ) => void;
-  onQuickPrompt: (prompt: string) => void;
+  onQuickPrompt?: (prompt: string) => void;
 }
 
 export function OverviewView({ snapshot, onNavigate, onQuickPrompt }: OverviewViewProps) {
@@ -91,7 +91,17 @@ export function OverviewView({ snapshot, onNavigate, onQuickPrompt }: OverviewVi
         <div className="bg-white border border-slate-200 rounded-xl p-5">
           <p className="text-xs font-medium text-slate-500">WhatsApp status · Enquiries</p>
           <div className="mt-2 flex items-center gap-2">
-            {shop.whatsappConnected ? (
+            {shop.whatsappConnectionStatus === 'pending' ? (
+              <>
+                <AlertCircle className="w-5 h-5 text-amber-600 shrink-0" />
+                <span className="text-lg font-semibold text-amber-700">Connecting</span>
+              </>
+            ) : shop.whatsappConnectionStatus !== 'connected' ? (
+              <>
+                <AlertCircle className="w-5 h-5 text-amber-600 shrink-0" />
+                <span className="text-lg font-semibold text-amber-700">Setup needed</span>
+              </>
+            ) : shop.whatsappConnected ? (
               <>
                 <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
                 <span className="text-lg font-semibold text-emerald-700">Connected</span>
@@ -106,6 +116,16 @@ export function OverviewView({ snapshot, onNavigate, onQuickPrompt }: OverviewVi
           <p className="mt-1.5 text-xs text-slate-500 font-mono tabular-nums truncate">
             {stats.enquiriesToday} enquiries today · {shop.whatsappNumber}
           </p>
+          {shop.whatsappConnectionStatus !== 'connected' &&
+            shop.whatsappConnectionStatus !== 'pending' && (
+              <button
+                type="button"
+                onClick={() => onNavigate('whatsapp')}
+                className="mt-2 text-xs font-semibold text-emerald-700 hover:text-emerald-800"
+              >
+                Set up WhatsApp
+              </button>
+            )}
         </div>
       </section>
 
@@ -231,7 +251,7 @@ export function OverviewView({ snapshot, onNavigate, onQuickPrompt }: OverviewVi
         </div>
       )}
 
-      {/* Live Demo Walkthrough Prompts */}
+      {onQuickPrompt && (
       <section className="bg-white border border-slate-200 rounded-xl p-5">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div>
@@ -271,6 +291,7 @@ export function OverviewView({ snapshot, onNavigate, onQuickPrompt }: OverviewVi
           ))}
         </div>
       </section>
+      )}
 
       {/* Two-Column Detail Split: Low Stock + Recent Activity */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">

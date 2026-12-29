@@ -182,7 +182,7 @@ export function StaffView({
                 <td className="py-2.5 px-4 text-emerald-700 font-medium">Allowed</td>
               </tr>
               <tr>
-                <td className="py-2.5 px-4 font-medium">Manage staff &amp; subscription plan</td>
+                <td className="py-2.5 px-4 font-medium">Manage staff &amp; shop settings</td>
                 <td className="py-2.5 px-4 text-red-600">Blocked</td>
                 <td className="py-2.5 px-4 text-red-600">Blocked</td>
                 <td className="py-2.5 px-4 text-emerald-700 font-medium">Allowed</td>

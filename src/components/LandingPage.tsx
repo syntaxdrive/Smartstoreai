@@ -15,7 +15,8 @@ import type {
 import { api } from '../lib/api';
 
 interface LandingPageProps {
-  onOpenDemo: () => void;
+  onRegister: () => void;
+  onLogin: () => void;
 }
 
 const HERO_IMAGE = '/src/assets/images/sabi_hero_retail_1795759591343.jpg';
@@ -60,12 +61,11 @@ const SHOP_COMPARISONS = [
   },
 ];
 
-export function LandingPage({ onOpenDemo }: LandingPageProps) {
+export function LandingPage({ onRegister, onLogin }: LandingPageProps) {
   const [summary, setSummary] = useState<WaitlistSummary>({
     totalCount: 0,
   });
 
-  const [heroContact, setHeroContact] = useState('');
   const [fullName, setFullName] = useState('');
   const [shopName, setShopName] = useState('');
   const [city, setCity] = useState('');
@@ -100,23 +100,6 @@ export function LandingPage({ onOpenDemo }: LandingPageProps) {
       active = false;
     };
   }, []);
-
-  function handleHeroJump(e: FormEvent) {
-    e.preventDefault();
-    const val = heroContact.trim();
-    if (val) {
-      if (val.includes('@')) {
-        setEmail(val);
-      } else {
-        setWhatsappNumber(val);
-      }
-    }
-    setJoinedResult(null);
-    waitlistSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    setTimeout(() => {
-      fullNameInputRef.current?.focus();
-    }, 350);
-  }
 
   async function handleWaitlistSubmit(e: FormEvent) {
     e.preventDefault();
@@ -225,10 +208,17 @@ export function LandingPage({ onOpenDemo }: LandingPageProps) {
           <div className="flex items-center shrink-0">
             <button
               type="button"
-              onClick={onOpenDemo}
+              onClick={onLogin}
+              className="px-3 py-2 text-xs sm:text-sm font-semibold text-slate-700 hover:text-slate-900 whitespace-nowrap cursor-pointer"
+            >
+              Sign in
+            </button>
+            <button
+              type="button"
+              onClick={onRegister}
               className="px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600"
             >
-              Open Live Demo
+              Create shop account
             </button>
           </div>
         </div>
@@ -253,30 +243,14 @@ export function LandingPage({ onOpenDemo }: LandingPageProps) {
                 and protects your margins.
               </p>
 
-              {/* Hero Quick-Join Waitlist Form */}
-              <form
-                onSubmit={handleHeroJump}
-                className="mt-7 flex flex-col sm:flex-row gap-3 max-w-lg"
+              <button
+                type="button"
+                onClick={onRegister}
+                className="mt-7 inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600"
               >
-                <label htmlFor="hero-waitlist-contact" className="sr-only">
-                  Email or WhatsApp number
-                </label>
-                <input
-                  id="hero-waitlist-contact"
-                  type="text"
-                  value={heroContact}
-                  onChange={(e) => setHeroContact(e.target.value)}
-                  placeholder="Enter email or WhatsApp number"
-                  className="flex-1 min-w-0 bg-white border border-slate-300 rounded-lg px-4 py-3 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-emerald-600"
-                />
-                <button
-                  type="submit"
-                  className="inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600"
-                >
-                  Join Waitlist
-                  <ArrowRight className="w-4 h-4" />
-                </button>
-              </form>
+                Create your shop account
+                <ArrowRight className="w-4 h-4" />
+              </button>
 
               <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-slate-500">
                 <span className="tabular-nums font-medium text-slate-700">
@@ -289,10 +263,10 @@ export function LandingPage({ onOpenDemo }: LandingPageProps) {
                 <span aria-hidden="true">·</span>
                 <button
                   type="button"
-                  onClick={onOpenDemo}
+                  onClick={onRegister}
                   className="font-semibold text-emerald-700 hover:text-emerald-800 hover:underline underline-offset-4 cursor-pointer whitespace-nowrap"
                 >
-                  Try the live shop demo
+                  Set up your shop
                 </button>
               </div>
             </div>
@@ -424,10 +398,10 @@ export function LandingPage({ onOpenDemo }: LandingPageProps) {
             </div>
             <button
               type="button"
-              onClick={onOpenDemo}
+              onClick={onRegister}
               className="inline-flex items-center gap-1.5 text-sm font-semibold text-emerald-700 hover:text-emerald-800 whitespace-nowrap shrink-0 cursor-pointer"
             >
-              Inspect live dashboard
+              Create your shop account
               <ArrowRight className="w-4 h-4" />
             </button>
           </div>
@@ -709,10 +683,10 @@ export function LandingPage({ onOpenDemo }: LandingPageProps) {
                   <div className="flex flex-wrap items-center gap-3 pt-2">
                     <button
                       type="button"
-                      onClick={onOpenDemo}
+                      onClick={onRegister}
                       className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
                     >
-                      Test Live Demo While You Wait
+                      Create your shop account
                       <ArrowRight className="w-4 h-4" />
                     </button>
                     <button
@@ -915,10 +889,10 @@ export function LandingPage({ onOpenDemo }: LandingPageProps) {
             </a>
             <button
               type="button"
-              onClick={onOpenDemo}
+              onClick={onRegister}
               className="font-semibold text-emerald-700 hover:text-emerald-800 whitespace-nowrap cursor-pointer"
             >
-              Open Live Demo
+              Create shop account
             </button>
           </div>
         </div>

@@ -1,30 +1,55 @@
 -- Sabi AI (SmartStore) Supabase PostgreSQL Schema
--- Run this once in your Supabase Dashboard -> SQL Editor
-
-create table if not exists public.app_users (
-  id text primary key,
-  name text not null,
-  email text not null unique,
-  password_hash text not null,
-  created_at timestamptz not null default now()
-);
+-- Run this in your Supabase Dashboard -> SQL Editor.
+-- Legacy app-managed users are removed; seller identities are stored by Supabase Auth.
 
 create table if not exists public.shops (
   id text primary key,
-  owner_user_id text references public.app_users(id) on delete set null,
+  owner_user_id uuid references auth.users(id) on delete set null,
   is_demo boolean not null default false,
   name text not null,
   location text not null,
   category text not null default 'Supermarket & Provisions',
   whatsapp_number text not null,
   whatsapp_phone_number_id text,
-  whatsapp_connected boolean not null default true,
+  whatsapp_business_account_id text,
+  whatsapp_provider text,
+  whatsapp_connection_status text not null default 'not_connected',
+  whatsapp_connected boolean not null default false,
   plan_id text not null default 'starter',
   created_at timestamptz not null default now()
 );
 
+-- Link shop ownership to Supabase Auth identities, not an app-managed password table.
+-- Legacy non-UUID owner IDs are cleared; shop records themselves are preserved.
+alter table public.shops
+  drop constraint if exists shops_owner_user_id_fkey;
+alter table public.shops
+  alter column owner_user_id type uuid using (
+    case
+      when owner_user_id::text ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        then owner_user_id::text::uuid
+      else null
+    end
+  );
+alter table public.shops
+  add constraint shops_owner_user_id_fkey
+  foreign key (owner_user_id) references auth.users(id) on delete set null;
+drop table if exists public.app_users;
+
+alter table public.shops
+  add column if not exists whatsapp_provider text;
+alter table public.shops
+  add column if not exists whatsapp_business_account_id text;
+alter table public.shops
+  add column if not exists whatsapp_connection_status text not null default 'not_connected';
+alter table public.shops
+  alter column whatsapp_connected set default false;
+
 create index if not exists idx_shops_owner on public.shops(owner_user_id);
 create index if not exists idx_shops_phone_number_id on public.shops(whatsapp_phone_number_id);
+create unique index if not exists idx_shops_whatsapp_phone_number_id_unique
+  on public.shops(whatsapp_phone_number_id)
+  where whatsapp_phone_number_id is not null;
 
 create table if not exists public.products (
   id text primary key,
@@ -156,7 +181,6 @@ create table if not exists public.whatsapp_threads (
 
 -- Enable Row Level Security with no public anon policies.
 -- All server queries run through our backend API using SUPABASE_SERVICE_ROLE_KEY.
-alter table public.app_users enable row level security;
 alter table public.shops enable row level security;
 alter table public.products enable row level security;
 alter table public.staff enable row level security;

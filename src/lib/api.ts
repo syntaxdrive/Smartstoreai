@@ -1,5 +1,4 @@
 import type {
-  AuthSessionResponse,
   AuthUser,
   DashboardSnapshot,
   HealthStatusResponse,
@@ -13,12 +12,25 @@ import type {
   StockAdjustmentReason,
   StockLossRecord,
   StoreCategoryOption,
-  SubscriptionPlanId,
   WaitlistJoinResponse,
   WaitlistSummary,
 } from '../types';
+import { getSupabaseAuthClient } from './supabaseAuth';
 
 let inMemoryAuthToken: string | null = null;
+const PENDING_SHOP_SETUP_KEY = 'sabi_pending_shop_setup';
+
+export interface PendingShopSetup {
+  email: string;
+  shop: {
+    name: string;
+    location: string;
+    category: string;
+    whatsappNumber: string;
+    ownerName: string;
+    ownerPhone: string;
+  };
+}
 
 async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
   const headers: Record<string, string> = {
@@ -58,37 +70,99 @@ async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  setAuthToken(token: string | null) {
-    inMemoryAuthToken = token;
+  subscribeAuthChanges(callback: (event: string, signedIn: boolean) => void) {
+    return getSupabaseAuthClient().auth.onAuthStateChange((event, session) => {
+      inMemoryAuthToken = session?.access_token || null;
+      callback(event, Boolean(session));
+    }).data.subscription;
+  },
+
+  async register(payload: {
+    name: string;
+    email: string;
+    password: string;
+  }): Promise<{ hasSession: boolean }> {
+    const { data, error } = await getSupabaseAuthClient().auth.signUp({
+      email: payload.email.trim().toLowerCase(),
+      password: payload.password,
+      options: {
+        data: { name: payload.name.trim() },
+        emailRedirectTo: typeof window === 'undefined' ? undefined : window.location.origin,
+      },
+    });
+    if (error) throw error;
+    inMemoryAuthToken = data.session?.access_token || null;
+    return { hasSession: Boolean(data.session) };
+  },
+
+  async login(payload: { email: string; password: string }): Promise<void> {
+    const { data, error } = await getSupabaseAuthClient().auth.signInWithPassword({
+      email: payload.email.trim().toLowerCase(),
+      password: payload.password,
+    });
+    if (error) throw error;
+    inMemoryAuthToken = data.session.access_token;
+  },
+
+  async signOut(): Promise<void> {
+    const { error } = await getSupabaseAuthClient().auth.signOut();
+    if (error) throw error;
+    inMemoryAuthToken = null;
+  },
+
+  savePendingShopSetup(setup: PendingShopSetup): void {
+    if (typeof window === 'undefined') return;
+    window.localStorage.setItem(PENDING_SHOP_SETUP_KEY, JSON.stringify(setup));
+  },
+
+  getPendingShopSetup(): PendingShopSetup | null {
+    if (typeof window === 'undefined') return null;
+    const value = window.localStorage.getItem(PENDING_SHOP_SETUP_KEY);
+    if (!value) return null;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(value);
+    } catch {
+      throw new Error('Saved shop setup is invalid. Please start shop setup again.');
+    }
+    if (
+      typeof parsed !== 'object' ||
+      parsed === null ||
+      !('email' in parsed) ||
+      typeof parsed.email !== 'string' ||
+      !('shop' in parsed) ||
+      typeof parsed.shop !== 'object' ||
+      parsed.shop === null
+    ) {
+      throw new Error('Saved shop setup is invalid. Please start shop setup again.');
+    }
+    const shop = parsed.shop as Record<string, unknown>;
+    for (const key of ['name', 'location', 'category', 'whatsappNumber', 'ownerName', 'ownerPhone']) {
+      if (typeof shop[key] !== 'string') {
+        throw new Error('Saved shop setup is incomplete. Please start shop setup again.');
+      }
+    }
+    return {
+      email: parsed.email,
+      shop: {
+        name: shop.name as string,
+        location: shop.location as string,
+        category: shop.category as string,
+        whatsappNumber: shop.whatsappNumber as string,
+        ownerName: shop.ownerName as string,
+        ownerPhone: shop.ownerPhone as string,
+      },
+    };
+  },
+
+  clearPendingShopSetup(): void {
+    if (typeof window !== 'undefined') {
+      window.localStorage.removeItem(PENDING_SHOP_SETUP_KEY);
+    }
   },
 
   getHealth(): Promise<HealthStatusResponse> {
     return requestJson('/api/health');
-  },
-
-  register(payload: {
-    name: string;
-    email: string;
-    password: string;
-    shopName?: string;
-    location?: string;
-    category?: string;
-    whatsappNumber?: string;
-    whatsappPhoneNumberId?: string;
-    ownerPhone?: string;
-    planId?: SubscriptionPlanId;
-  }): Promise<AuthSessionResponse> {
-    return requestJson('/api/auth/register', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-  },
-
-  login(payload: { email: string; password: string }): Promise<AuthSessionResponse> {
-    return requestJson('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
   },
 
   getMe(): Promise<{ user: AuthUser; shops: Shop[] }> {
@@ -127,10 +201,8 @@ export const api = {
     location: string;
     category: string;
     whatsappNumber: string;
-    whatsappPhoneNumberId?: string;
     ownerName: string;
     ownerPhone: string;
-    planId: SubscriptionPlanId;
   }): Promise<{ shop: Shop }> {
     return requestJson('/api/shops', {
       method: 'POST',
@@ -143,7 +215,7 @@ export const api = {
     payload: Partial<
       Pick<
         Shop,
-        'whatsappNumber' | 'whatsappPhoneNumberId' | 'whatsappConnected' | 'planId' | 'name' | 'location'
+        'whatsappNumber' | 'whatsappConnected' | 'name' | 'location'
       >
     >
   ): Promise<{ shop: Shop }> {

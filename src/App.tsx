@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   ArrowLeft,
@@ -16,7 +16,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import type { AuthSessionResponse, AuthUser, DashboardSnapshot, Shop } from './types';
+import type { AuthUser, DashboardSnapshot, Shop } from './types';
 import { api } from './lib/api';
 import { OverviewView } from './components/OverviewView';
 import { ProductsView } from './components/ProductsView';
@@ -39,6 +39,12 @@ type NavTab =
   | 'activity'
   | 'whatsapp';
 
+const SHOW_WHATSAPP_SIMULATOR = import.meta.env.DEV;
+
+function getTenantChoices(shops: Shop[]): Shop[] {
+  return shops.filter((shop) => !shop.isDemo);
+}
+
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { id: 'products', label: 'Products', icon: Package },
@@ -46,38 +52,38 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard
   { id: 'inventory', label: 'Inventory & losses', icon: Boxes },
   { id: 'staff', label: 'Staff & permissions', icon: Users },
   { id: 'activity', label: 'Activity history', icon: Activity },
-  { id: 'whatsapp', label: 'WhatsApp & plan', icon: Settings },
+  { id: 'whatsapp', label: 'WhatsApp setup', icon: Settings },
 ];
 
 export default function App() {
-  const [viewMode, setViewMode] = useState<'landing' | 'demo'>(() => {
-    if (typeof window !== 'undefined') {
-      const params = new URLSearchParams(window.location.search);
-      if (params.get('view') === 'demo') return 'demo';
-    }
-    return 'landing';
-  });
+  const [viewMode, setViewMode] = useState<'landing' | 'dashboard'>('landing');
 
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
   const [shops, setShops] = useState<Shop[]>([]);
-  const [activeShopId, setActiveShopId] = useState<string>('shop_adebayo_lagos');
+  const [activeShopId, setActiveShopId] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
+  const [authRestoring, setAuthRestoring] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
 
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
-  const [showSimulatorOnDesktop, setShowSimulatorOnDesktop] = useState(true);
+  const [showSimulatorOnDesktop, setShowSimulatorOnDesktop] = useState(
+    SHOW_WHATSAPP_SIMULATOR
+  );
   const [mobileView, setMobileView] = useState<'dashboard' | 'simulator'>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [showNewShopModal, setShowNewShopModal] = useState(false);
   const [authModalMode, setAuthModalMode] = useState<'login' | 'register' | null>(null);
   const [externalPrompt, setExternalPrompt] = useState<{ id: number; text: string } | null>(null);
+  const authModalModeRef = useRef(authModalMode);
+  authModalModeRef.current = authModalMode;
 
   const loadSnapshot = useCallback(async (shopId: string) => {
+    setLoading(true);
     try {
       const data = await api.getDashboard(shopId);
       setSnapshot(data);
-      setShops(data.allShops);
+      setShops(getTenantChoices(data.allShops));
       setErrorMsg('');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to load shop data.');
@@ -87,11 +93,80 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (!activeShopId) {
+      setSnapshot(null);
+      setLoading(false);
+      return;
+    }
     void loadSnapshot(activeShopId);
   }, [activeShopId, loadSnapshot]);
 
+  const handleAuthenticated = useCallback(async () => {
+    setAuthRestoring(true);
+    try {
+      let session = await api.getMe();
+      let tenantChoices = getTenantChoices(session.shops);
+      const pendingSetup = api.getPendingShopSetup();
+      if (pendingSetup?.email.toLowerCase() === session.user.email.toLowerCase()) {
+        if (tenantChoices.length === 0) {
+          await api.createShop({
+            ...pendingSetup.shop,
+          });
+          session = await api.getMe();
+          tenantChoices = getTenantChoices(session.shops);
+        }
+        api.clearPendingShopSetup();
+      }
+
+      setCurrentUser(session.user);
+      setShops(tenantChoices);
+      const firstShop =
+        tenantChoices.find((shop) => shop.ownerUserId === session.user.id) || tenantChoices[0];
+      setActiveShopId(firstShop?.id || null);
+      setViewMode('dashboard');
+      setAuthModalMode(null);
+      setErrorMsg('');
+    } finally {
+      setAuthRestoring(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      const subscription = api.subscribeAuthChanges((event, signedIn) => {
+        if (event === 'INITIAL_SESSION') {
+          if (signedIn) {
+            void handleAuthenticated().catch((err: unknown) => {
+              setErrorMsg(err instanceof Error ? err.message : 'Could not restore your account.');
+            });
+          } else {
+            setAuthRestoring(false);
+          }
+        } else if (event === 'SIGNED_IN' && signedIn && !authModalModeRef.current) {
+          void handleAuthenticated().catch((err: unknown) => {
+            setErrorMsg(err instanceof Error ? err.message : 'Could not load your account.');
+          });
+        } else if (event === 'SIGNED_OUT') {
+          setCurrentUser(null);
+          setShops([]);
+          setSnapshot(null);
+          setActiveShopId(null);
+          setViewMode('landing');
+          setAuthRestoring(false);
+        }
+      });
+      return () => subscription.unsubscribe();
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Supabase Auth could not be initialized.'
+      );
+      setAuthRestoring(false);
+      return;
+    }
+  }, [handleAuthenticated]);
+
   const handleRefresh = useCallback(async () => {
-    await loadSnapshot(activeShopId);
+    if (activeShopId) await loadSnapshot(activeShopId);
   }, [activeShopId, loadSnapshot]);
 
   function handleQuickPrompt(prompt: string) {
@@ -101,27 +176,16 @@ export default function App() {
   }
 
   async function handleShopCreated(shop: Shop) {
+    setViewMode('dashboard');
     setActiveShopId(shop.id);
-    await loadSnapshot(shop.id);
-  }
-
-  async function handleAuthenticated(session: AuthSessionResponse) {
-    api.setAuthToken(session.token);
-    setCurrentUser(session.user);
-    setShops(session.shops);
-    const firstOwned =
-      session.shops.find((s) => s.ownerUserId === session.user.id) || session.shops[0];
-    if (firstOwned) {
-      setActiveShopId(firstOwned.id);
-      await loadSnapshot(firstOwned.id);
-    }
   }
 
   async function handleSignOut() {
-    api.setAuthToken(null);
-    setCurrentUser(null);
-    setActiveShopId('shop_adebayo_lagos');
-    await loadSnapshot('shop_adebayo_lagos');
+    try {
+      await api.signOut();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not sign out.');
+    }
   }
 
   const ownerMember =
@@ -132,22 +196,48 @@ export default function App() {
   const currentNavLabel =
     NAV_ITEMS.find((n) => n.id === activeTab)?.label || 'Dashboard';
 
-  function switchViewMode(next: 'landing' | 'demo') {
+  function switchViewMode(next: 'landing' | 'dashboard') {
     setViewMode(next);
     if (typeof window !== 'undefined') {
       const url = new URL(window.location.href);
-      if (next === 'demo') {
-        url.searchParams.set('view', 'demo');
-      } else {
-        url.searchParams.delete('view');
-      }
+      url.searchParams.delete('view');
       window.history.replaceState({}, '', url.toString());
       window.scrollTo({ top: 0 });
     }
   }
 
+  if (authRestoring) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 text-sm text-slate-500">
+        Loading your account…
+      </div>
+    );
+  }
+
   if (viewMode === 'landing') {
-    return <LandingPage onOpenDemo={() => switchViewMode('demo')} />;
+    return (
+      <>
+        {errorMsg && (
+          <div
+            role="alert"
+            className="fixed left-1/2 top-4 z-40 w-[min(92vw,40rem)] -translate-x-1/2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 shadow"
+          >
+            {errorMsg}
+          </div>
+        )}
+        <LandingPage
+          onRegister={() => setAuthModalMode('register')}
+          onLogin={() => setAuthModalMode('login')}
+        />
+        {authModalMode && (
+          <AuthModal
+            initialMode={authModalMode}
+            onClose={() => setAuthModalMode(null)}
+            onAuthenticated={handleAuthenticated}
+          />
+        )}
+      </>
+    );
   }
 
   return (
@@ -198,14 +288,13 @@ export default function App() {
           <div className="relative">
             <select
               id="shop-select"
-              value={activeShopId}
+              value={activeShopId || ''}
               onChange={(e) => setActiveShopId(e.target.value)}
               className="w-full text-xs font-medium text-slate-900 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-2 focus:outline-none focus:border-emerald-600"
             >
               {shops.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.name}
-                  {!s.isDemo ? ' (Private)' : ''}
                 </option>
               ))}
             </select>
@@ -240,15 +329,12 @@ export default function App() {
           })}
         </nav>
 
-        {/* Plan & Owner Account Footer */}
+        {/* Owner Account Footer */}
         <div className="px-4 py-3.5 border-t border-slate-200 text-xs text-slate-500 space-y-2.5">
           {snapshot && (
             <div>
               <p className="font-medium text-slate-700 truncate">{actorName}</p>
-              <p className="capitalize">
-                {snapshot.shop.planId.replace('_', '-')} plan ·{' '}
-                {snapshot.shop.isDemo ? 'Demo DB' : 'Private DB'}
-              </p>
+              <p>Free pilot · Private shop</p>
             </div>
           )}
           {!currentUser && (
@@ -266,7 +352,7 @@ export default function App() {
             className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 hover:text-emerald-800 cursor-pointer whitespace-nowrap"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
-            Back to waitlist page
+            Back to home page
           </button>
         </div>
       </aside>
@@ -287,6 +373,7 @@ export default function App() {
           </span>
         </div>
 
+        {SHOW_WHATSAPP_SIMULATOR && (
         <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg shrink-0">
           <button
             type="button"
@@ -307,6 +394,7 @@ export default function App() {
             WhatsApp
           </button>
         </div>
+        )}
       </header>
 
       {/* Mobile Drawer */}
@@ -342,14 +430,13 @@ export default function App() {
                 </button>
               </div>
               <select
-                value={activeShopId}
+                value={activeShopId || ''}
                 onChange={(e) => setActiveShopId(e.target.value)}
                 className="w-full text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-2"
               >
                 {shops.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.name}
-                    {!s.isDemo ? ' (Private)' : ''}
                   </option>
                 ))}
               </select>
@@ -411,7 +498,7 @@ export default function App() {
                 className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 hover:text-emerald-800 cursor-pointer"
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
-                Back to waitlist page
+                Back to home page
               </button>
             </div>
           </div>
@@ -440,16 +527,18 @@ export default function App() {
               </h1>
             </div>
 
-            <div className="flex items-center gap-3 shrink-0">
-              <button
-                type="button"
-                onClick={() => setShowSimulatorOnDesktop((v) => !v)}
-                className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <MessageSquare className="w-3.5 h-3.5 text-emerald-600" />
-                {showSimulatorOnDesktop ? 'Hide WhatsApp Simulator' : 'Open WhatsApp Simulator'}
-              </button>
-            </div>
+            {SHOW_WHATSAPP_SIMULATOR && (
+              <div className="flex items-center gap-3 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowSimulatorOnDesktop((v) => !v)}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <MessageSquare className="w-3.5 h-3.5 text-emerald-600" />
+                  {showSimulatorOnDesktop ? 'Hide WhatsApp Simulator' : 'Open WhatsApp Simulator'}
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Dashboard Viewport */}
@@ -460,7 +549,7 @@ export default function App() {
               </div>
             )}
 
-            {loading || !snapshot ? (
+            {loading ? (
               <div className="space-y-4">
                 <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
                   {[1, 2, 3, 4].map((n) => (
@@ -469,13 +558,47 @@ export default function App() {
                 </div>
                 <div className="h-64 bg-white border border-slate-200 rounded-xl animate-pulse" />
               </div>
+            ) : !snapshot ? (
+              activeShopId ? (
+                <div className="rounded-xl border border-slate-200 bg-white p-8 text-center">
+                  <h2 className="text-base font-semibold text-slate-900">
+                    Your shop dashboard could not load
+                  </h2>
+                  <p className="mt-2 text-sm text-slate-600">
+                    Check your connection and try again. Your saved shop data is unchanged.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void loadSnapshot(activeShopId)}
+                    className="mt-5 rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800"
+                  >
+                    Retry
+                  </button>
+                </div>
+              ) : (
+                <div className="rounded-xl border border-slate-200 bg-white p-8 text-center">
+                  <h2 className="text-base font-semibold text-slate-900">
+                    Create your first shop
+                  </h2>
+                  <p className="mt-2 text-sm text-slate-600">
+                    Add your shop details, then set up products and staff from the dashboard.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setShowNewShopModal(true)}
+                    className="mt-5 rounded-lg bg-emerald-700 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-800"
+                  >
+                    Set up shop
+                  </button>
+                </div>
+              )
             ) : (
               <>
                 {activeTab === 'dashboard' && (
                   <OverviewView
                     snapshot={snapshot}
                     onNavigate={(tab) => setActiveTab(tab)}
-                    onQuickPrompt={handleQuickPrompt}
+                    onQuickPrompt={SHOW_WHATSAPP_SIMULATOR ? handleQuickPrompt : undefined}
                   />
                 )}
                 {activeTab === 'products' && (
@@ -532,7 +655,7 @@ export default function App() {
         </main>
 
         {/* Right Docked WhatsApp Attendant Simulator */}
-        {snapshot && (
+        {SHOW_WHATSAPP_SIMULATOR && snapshot && (
           <aside
             className={`${
               mobileView === 'simulator'

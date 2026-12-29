@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { X } from 'lucide-react';
-import type { Shop, SubscriptionPlanId } from '../types';
+import type { Shop } from '../types';
 import { api } from '../lib/api';
 
 interface NewShopModalProps {
@@ -13,10 +13,8 @@ export function NewShopModal({ onClose, onCreated }: NewShopModalProps) {
   const [location, setLocation] = useState('');
   const [category, setCategory] = useState('Supermarket & Provisions');
   const [whatsappNumber, setWhatsappNumber] = useState('+234 805 555 0300');
-  const [whatsappPhoneNumberId, setWhatsappPhoneNumberId] = useState('');
   const [ownerName, setOwnerName] = useState('');
   const [ownerPhone, setOwnerPhone] = useState('+2348051110001');
-  const [planId, setPlanId] = useState<SubscriptionPlanId>('starter');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -30,10 +28,8 @@ export function NewShopModal({ onClose, onCreated }: NewShopModalProps) {
         location,
         category,
         whatsappNumber,
-        whatsappPhoneNumberId: whatsappPhoneNumberId.trim() || undefined,
         ownerName,
         ownerPhone,
-        planId,
       });
       await onCreated(shop);
       onClose();
@@ -94,31 +90,20 @@ export function NewShopModal({ onClose, onCreated }: NewShopModalProps) {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Shop WhatsApp number
-              </label>
-              <input
-                required
-                type="text"
-                value={whatsappNumber}
-                onChange={(e) => setWhatsappNumber(e.target.value)}
-                className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-600"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Plan</label>
-              <select
-                value={planId}
-                onChange={(e) => setPlanId(e.target.value as SubscriptionPlanId)}
-                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-600"
-              >
-                <option value="starter">Starter (₦5,000/mo)</option>
-                <option value="growth">Growth (₦10,000/mo)</option>
-                <option value="multi_branch">Multi-branch (₦25,000+/mo)</option>
-              </select>
-            </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Shop WhatsApp Business number
+            </label>
+            <input
+              required
+              type="text"
+              value={whatsappNumber}
+              onChange={(e) => setWhatsappNumber(e.target.value)}
+              className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-600"
+            />
+            <p className="mt-1 text-[11px] text-slate-500">
+              We’ll guide you through connecting it after setup.
+            </p>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -155,18 +140,6 @@ export function NewShopModal({ onClose, onCreated }: NewShopModalProps) {
                 value={category}
                 onChange={(e) => setCategory(e.target.value)}
                 className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-600"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Meta Phone Number ID (optional)
-              </label>
-              <input
-                type="text"
-                value={whatsappPhoneNumberId}
-                onChange={(e) => setWhatsappPhoneNumberId(e.target.value)}
-                placeholder="e.g. 543210987654321"
-                className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-600"
               />
             </div>
           </div>

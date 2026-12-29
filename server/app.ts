@@ -1,7 +1,12 @@
 import crypto from 'crypto';
 import express from 'express';
 import type { Request, Response } from 'express';
-import { store } from './store.ts';
+import {
+  canonicalPhoneKey,
+  store,
+  WhatsAppConnectionConflictError,
+} from './store.ts';
+import { getSupabaseAdmin, isSupabaseConfigured } from './supabaseClient.ts';
 import {
   downloadMetaMediaAsBase64,
   getMetaWhatsAppReadiness,
@@ -24,73 +29,92 @@ import { getActiveAiInfo, transcribeVoiceNote } from './ai.ts';
 import { generateWaitlistExcelBuffer } from './waitlistExcel.ts';
 import type {
   AuthUser,
+  Product,
+  Shop,
   StaffCountRange,
   StaffRole,
   StoreCategoryOption,
-  SubscriptionPlanId,
 } from '../src/types.ts';
 
 interface RequestWithRawBody extends Request {
   rawBody?: Buffer;
 }
 
-interface SessionPayload {
-  userId: string;
-  email: string;
-  name: string;
-  exp: number;
-}
-
-const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
-
-function getSessionSecret(): string {
-  const configured = process.env.SESSION_SECRET?.trim();
-  return configured && configured.length >= 16 ? configured : EPHEMERAL_SESSION_SECRET;
-}
-
-function createSessionToken(user: AuthUser): string {
-  const payload: SessionPayload = {
-    userId: user.id,
-    email: user.email,
-    name: user.name,
-    exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
-  };
-  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-  const sig = crypto
-    .createHmac('sha256', getSessionSecret())
-    .update(encoded)
-    .digest('base64url');
-  return `${encoded}.${sig}`;
-}
-
-function parseSessionToken(req: Request): SessionPayload | null {
+async function getAuthenticatedUser(req: Request): Promise<AuthUser | null> {
   const header = req.headers.authorization;
   if (!header || !header.startsWith('Bearer ')) return null;
   const token = header.slice('Bearer '.length).trim();
-  const dotIdx = token.indexOf('.');
-  if (dotIdx <= 0) return null;
+  if (!token) return null;
 
-  const encoded = token.slice(0, dotIdx);
-  const sig = token.slice(dotIdx + 1);
-  const expectedSig = crypto
-    .createHmac('sha256', getSessionSecret())
-    .update(encoded)
-    .digest('base64url');
+  const supabase = getSupabaseAdmin();
+  if (!supabase) return null;
+  const { data, error } = await supabase.auth.getUser(token);
+  if (error || !data.user) return null;
 
-  if (sig.length !== expectedSig.length) return null;
-  if (!crypto.timingSafeEqual(Buffer.from(sig, 'utf8'), Buffer.from(expectedSig, 'utf8'))) {
-    return null;
+  return {
+    id: data.user.id,
+    name:
+      typeof data.user.user_metadata?.name === 'string'
+        ? data.user.user_metadata.name
+        : data.user.email || 'Shop Owner',
+    email: data.user.email || '',
+    createdAt: data.user.created_at,
+  };
+}
+
+function authorizeN8nRequest(req: Request, res: Response): boolean {
+  const expectedToken = process.env.N8N_API_TOKEN?.trim();
+  if (!expectedToken || expectedToken.length < 32) {
+    res.status(503).json({ error: 'n8n integration is not configured.' });
+    return false;
   }
 
-  try {
-    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as SessionPayload;
-    if (!parsed.userId || !parsed.exp || parsed.exp < Date.now()) {
-      return null;
-    }
-    return parsed;
-  } catch {
-    return null;
+  const authorization = req.header('authorization') || '';
+  const providedToken = authorization.startsWith('Bearer ')
+    ? authorization.slice('Bearer '.length).trim()
+    : '';
+  const expectedBuffer = Buffer.from(expectedToken, 'utf8');
+  const providedBuffer = Buffer.from(providedToken, 'utf8');
+  if (
+    providedBuffer.length !== expectedBuffer.length ||
+    !crypto.timingSafeEqual(providedBuffer, expectedBuffer)
+  ) {
+    res.status(401).json({ error: 'Invalid integration credentials.' });
+    return false;
   }
+
+  return true;
+}
+
+async function resolveN8nShopIdentity(params: {
+  phoneNumberId?: string;
+  toBusinessPhone?: string;
+  fromPhone: string;
+}): Promise<Shop | undefined> {
+  const shop = await store.getShopByWhatsappIdentity(params);
+  if (!shop) return undefined;
+
+  const phoneIdMatches =
+    !params.phoneNumberId || shop.whatsappPhoneNumberId === params.phoneNumberId;
+  const businessPhoneMatches =
+    !params.toBusinessPhone ||
+    canonicalPhoneKey(shop.whatsappNumber) === canonicalPhoneKey(params.toBusinessPhone);
+  return phoneIdMatches && businessPhoneMatches ? shop : undefined;
+}
+
+function normalizeProductMatchValue(value: string): string {
+  return value.trim().replace(/\s+/g, ' ').toLocaleLowerCase();
+}
+
+function isValidPhoneNumber(value: string): boolean {
+  const digits = value.replace(/\D/g, '');
+  return digits.length >= 8 && digits.length <= 15;
+}
+
+function isValidExpiryDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
 async function authorizeShopAccess(req: Request, res: Response, shopId: string) {
@@ -100,17 +124,14 @@ async function authorizeShopAccess(req: Request, res: Response, shopId: string) 
     return null;
   }
 
-  // Demo shops are open for instant exploration; private user shops require owner auth.
-  if (!shop.isDemo) {
-    const session = parseSessionToken(req);
-    if (!session) {
-      res.status(401).json({ error: 'Sign in required to access this private shop.' });
-      return null;
-    }
-    if (shop.ownerUserId && shop.ownerUserId !== session.userId) {
-      res.status(403).json({ error: 'You do not have permission to access this shop.' });
-      return null;
-    }
+  const user = await getAuthenticatedUser(req);
+  if (!user) {
+    res.status(401).json({ error: 'Sign in required to access this shop.' });
+    return null;
+  }
+  if (!shop.ownerUserId || shop.ownerUserId !== user.id) {
+    res.status(403).json({ error: 'You do not have permission to access this shop.' });
+    return null;
   }
 
   return shop;
@@ -140,6 +161,7 @@ export function createApiApp() {
       database: db.mode,
       databaseConfigured: db.configured,
       databaseIssue: db.issue,
+      supabaseAuthConfigured: isSupabaseConfigured(),
       ai,
       whatsapp: {
         ...twilio,
@@ -148,89 +170,10 @@ export function createApiApp() {
     });
   });
 
-  // Owner Auth Endpoints (stored in Supabase `app_users` when configured)
-  app.post('/api/auth/register', async (req, res) => {
-    try {
-      const {
-        name,
-        email,
-        password,
-        shopName,
-        location,
-        category,
-        whatsappNumber,
-        whatsappPhoneNumberId,
-        ownerPhone,
-        planId,
-      } = req.body || {};
-
-      const cleanEmail = String(email || '').trim().toLowerCase();
-      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-        res.status(400).json({ error: 'Please enter a valid email address.' });
-        return;
-      }
-
-      const result = await store.registerUserAccount({
-        name: String(name || ''),
-        email: cleanEmail,
-        password: String(password || ''),
-      });
-
-      if (!result.user) {
-        res.status(400).json({ error: result.error || 'Could not register account.' });
-        return;
-      }
-
-      if (shopName && String(shopName).trim()) {
-        await store.createShop({
-          ownerUserId: result.user.id,
-          isDemo: false,
-          name: String(shopName),
-          location: String(location || 'Lagos, Nigeria'),
-          category: String(category || 'Supermarket & Provisions'),
-          whatsappNumber: String(whatsappNumber || ownerPhone || '+234 800 000 0000'),
-          whatsappPhoneNumberId: whatsappPhoneNumberId ? String(whatsappPhoneNumberId) : null,
-          ownerName: result.user.name,
-          ownerPhone: String(ownerPhone || whatsappNumber || '+2348000000000'),
-          planId: (planId as SubscriptionPlanId) || 'starter',
-        });
-      }
-
-      const token = createSessionToken(result.user);
-      const shops = await store.getAccessibleShops(result.user.id);
-      res.status(201).json({ token, user: result.user, shops });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Registration failed.';
-      res.status(500).json({ error: message });
-    }
-  });
-
-  app.post('/api/auth/login', async (req, res) => {
-    try {
-      const { email, password } = req.body || {};
-      const result = await store.loginUserAccount(String(email || ''), String(password || ''));
-      if (!result.user) {
-        res.status(401).json({ error: result.error || 'Invalid email or password.' });
-        return;
-      }
-      const token = createSessionToken(result.user);
-      const shops = await store.getAccessibleShops(result.user.id);
-      res.json({ token, user: result.user, shops });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Sign-in failed.';
-      res.status(500).json({ error: message });
-    }
-  });
-
   app.get('/api/auth/me', async (req, res) => {
-    const session = parseSessionToken(req);
-    if (!session) {
-      res.status(401).json({ error: 'Not signed in.' });
-      return;
-    }
-    const user = await store.getUserById(session.userId);
+    const user = await getAuthenticatedUser(req);
     if (!user) {
-      res.status(401).json({ error: 'Account no longer exists.' });
+      res.status(401).json({ error: 'Not signed in.' });
       return;
     }
     const shops = await store.getAccessibleShops(user.id);
@@ -379,43 +322,55 @@ export function createApiApp() {
     }
   });
 
-  // List accessible shops (demo shops + authenticated owner's private shops)
+  // List only shops owned by the authenticated account.
   app.get('/api/shops', async (req, res) => {
-    const session = parseSessionToken(req);
-    const shops = await store.getAccessibleShops(session?.userId);
+    const user = await getAuthenticatedUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const shops = await store.getAccessibleShops(user.id);
     res.json({ shops });
   });
 
   // Create a new isolated shop tenant
   app.post('/api/shops', async (req, res) => {
-    const session = parseSessionToken(req);
+    const user = await getAuthenticatedUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in before creating a shop.' });
+      return;
+    }
     const {
       name,
       location,
       category,
       whatsappNumber,
-      whatsappPhoneNumberId,
       ownerName,
       ownerPhone,
-      planId,
     } = req.body || {};
-    if (!name || !location || !whatsappNumber || !ownerName || !ownerPhone) {
+    if (
+      !name ||
+      !location ||
+      !whatsappNumber ||
+      !ownerName ||
+      !ownerPhone ||
+      !isValidPhoneNumber(String(whatsappNumber)) ||
+      !isValidPhoneNumber(String(ownerPhone))
+    ) {
       res.status(400).json({
-        error: 'Shop name, location, WhatsApp number, owner name, and owner phone are required.',
+        error: 'Shop details, owner details, and valid WhatsApp numbers are required.',
       });
       return;
     }
     const shop = await store.createShop({
-      ownerUserId: session?.userId || null,
-      isDemo: !session,
+      ownerUserId: user.id,
       name: String(name),
       location: String(location),
       category: String(category || 'Supermarket & Provisions'),
       whatsappNumber: String(whatsappNumber),
-      whatsappPhoneNumberId: whatsappPhoneNumberId ? String(whatsappPhoneNumberId) : null,
-      ownerName: String(ownerName),
+      ownerName: String(ownerName).trim() || user.name,
       ownerPhone: String(ownerPhone),
-      planId: (planId as SubscriptionPlanId) || 'starter',
+      planId: 'starter',
     });
     res.status(201).json({ shop });
   });
@@ -425,8 +380,7 @@ export function createApiApp() {
     const shop = await authorizeShopAccess(req, res, req.params.shopId);
     if (!shop) return;
 
-    const session = parseSessionToken(req);
-    const snapshot = await store.getDashboardSnapshot(shop.id, session?.userId);
+    const snapshot = await store.getDashboardSnapshot(shop.id, shop.ownerUserId || undefined);
     if (!snapshot) {
       res.status(404).json({ error: 'Shop not found.' });
       return;
@@ -434,25 +388,39 @@ export function createApiApp() {
     res.json(snapshot);
   });
 
-  // Update shop WhatsApp connection, Phone Number ID, or subscription plan
+  // Update seller-editable shop settings; provider authorization controls connection status.
   app.patch('/api/shops/:shopId/config', async (req, res) => {
     const shop = await authorizeShopAccess(req, res, req.params.shopId);
     if (!shop) return;
 
     const {
       whatsappNumber,
-      whatsappPhoneNumberId,
       whatsappConnected,
-      planId,
       name,
       location,
     } = req.body || {};
 
+    if (
+      typeof whatsappNumber === 'string' &&
+      shop.whatsappConnectionStatus === 'connected' &&
+      canonicalPhoneKey(whatsappNumber) !== canonicalPhoneKey(shop.whatsappNumber)
+    ) {
+      res.status(409).json({
+        error: 'Disconnect WhatsApp before changing the connected business number.',
+      });
+      return;
+    }
+
+    if (whatsappConnected === true && shop.whatsappConnectionStatus !== 'connected') {
+      res.status(409).json({
+        error: 'Complete WhatsApp provider authorization before enabling the assistant.',
+      });
+      return;
+    }
+
     const updated = await store.updateShopConfig(shop.id, {
       whatsappNumber,
-      whatsappPhoneNumberId,
       whatsappConnected,
-      planId,
       name,
       location,
     });
@@ -717,6 +685,668 @@ export function createApiApp() {
     res.json({ member: updated });
   });
 
+  app.post('/api/integrations/n8n/whatsapp/connection', async (req, res) => {
+    if (!authorizeN8nRequest(req, res)) return;
+
+    const {
+      shopId,
+      provider,
+      status,
+      businessAccountId,
+      phoneNumberId,
+      businessPhoneNumber,
+    } = req.body || {};
+    const allowedProviders = ['meta', 'twilio'];
+    const allowedStatuses = ['not_connected', 'pending', 'connected'];
+    if (
+      typeof shopId !== 'string' ||
+      !shopId.trim() ||
+      shopId.length > 128 ||
+      !allowedStatuses.includes(status) ||
+      (provider !== null && provider !== undefined && !allowedProviders.includes(provider)) ||
+      (businessAccountId !== undefined &&
+        businessAccountId !== null &&
+        (typeof businessAccountId !== 'string' || businessAccountId.length > 128)) ||
+      (phoneNumberId !== undefined &&
+        phoneNumberId !== null &&
+        (typeof phoneNumberId !== 'string' || phoneNumberId.length > 128)) ||
+      (businessPhoneNumber !== undefined &&
+        businessPhoneNumber !== null &&
+        (typeof businessPhoneNumber !== 'string' || businessPhoneNumber.length > 64))
+    ) {
+      res.status(400).json({ error: 'Invalid WhatsApp connection details.' });
+      return;
+    }
+
+    if (
+      status === 'pending' &&
+      provider !== 'meta' &&
+      provider !== 'twilio'
+    ) {
+      res.status(400).json({ error: 'Select a WhatsApp provider before starting setup.' });
+      return;
+    }
+    if (
+      status === 'connected' &&
+      (!provider ||
+        typeof businessPhoneNumber !== 'string' ||
+        !isValidPhoneNumber(businessPhoneNumber) ||
+        (provider === 'meta' &&
+          (typeof phoneNumberId !== 'string' ||
+            !phoneNumberId.trim() ||
+            typeof businessAccountId !== 'string' ||
+            !businessAccountId.trim())))
+    ) {
+      res.status(400).json({
+        error: 'A verified business number and required provider IDs are needed to connect.',
+      });
+      return;
+    }
+
+    const shop = await store.getShopById(shopId.trim());
+    if (!shop || shop.isDemo || !shop.ownerUserId) {
+      res.status(404).json({ error: 'Shop not found.' });
+      return;
+    }
+
+    try {
+      const updated = await store.updateWhatsAppConnection(shop.id, {
+        provider: status === 'not_connected' ? null : provider,
+        status,
+        phoneNumberId,
+        businessAccountId,
+        businessPhoneNumber,
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Shop not found.' });
+        return;
+      }
+      res.json({
+        ok: true,
+        shop: {
+          id: updated.id,
+          whatsappProvider: updated.whatsappProvider,
+          whatsappConnectionStatus: updated.whatsappConnectionStatus,
+          whatsappBusinessAccountId: updated.whatsappBusinessAccountId,
+          whatsappPhoneNumberId: updated.whatsappPhoneNumberId,
+          whatsappNumber: updated.whatsappNumber,
+          assistantEnabled: updated.whatsappConnected,
+        },
+      });
+    } catch (err) {
+      if (err instanceof WhatsAppConnectionConflictError) {
+        res.status(409).json({ error: err.message });
+        return;
+      }
+      console.error('Could not update WhatsApp connection:', err);
+      res.status(500).json({ error: 'Could not update WhatsApp connection.' });
+    }
+  });
+
+  app.post('/api/integrations/n8n/whatsapp/context', async (req, res) => {
+    if (!authorizeN8nRequest(req, res)) return;
+
+    const {
+      messageId,
+      fromPhone,
+      phoneNumberId,
+      toBusinessPhone,
+      messageText,
+    } = req.body || {};
+    if (
+      typeof messageId !== 'string' ||
+      !messageId.trim() ||
+      messageId.length > 256 ||
+      typeof fromPhone !== 'string' ||
+      !fromPhone.trim() ||
+      fromPhone.length > 64 ||
+      (!phoneNumberId && !toBusinessPhone) ||
+      (phoneNumberId && (typeof phoneNumberId !== 'string' || phoneNumberId.length > 128)) ||
+      (toBusinessPhone &&
+        (typeof toBusinessPhone !== 'string' || toBusinessPhone.length > 64)) ||
+      typeof messageText !== 'string' ||
+      !messageText.trim() ||
+      messageText.length > 4000
+    ) {
+      res.status(400).json({
+        error:
+          'messageId, fromPhone, a business phone identity, and messageText are required.',
+      });
+      return;
+    }
+
+    if (await store.isMessageProcessed(messageId)) {
+      res.json({ ok: true, duplicate: true });
+      return;
+    }
+
+    const shop = await resolveN8nShopIdentity({
+      phoneNumberId: phoneNumberId ? String(phoneNumberId).trim() : undefined,
+      toBusinessPhone: toBusinessPhone ? String(toBusinessPhone).trim() : undefined,
+      fromPhone: String(fromPhone),
+    });
+    if (!shop) {
+      res.status(404).json({ error: 'No matching shop is configured for this WhatsApp number.' });
+      return;
+    }
+
+    const staffMember = await store.findStaffByPhoneInShop(shop.id, String(fromPhone));
+    const activeStaff = staffMember?.active ? staffMember : undefined;
+    const whatsappReady =
+      shop.whatsappConnected && shop.whatsappConnectionStatus === 'connected';
+    const accessDenied = !whatsappReady || !activeStaff;
+    const summary = `WhatsApp query: "${String(messageText).slice(0, 70)}${
+      String(messageText).length > 70 ? '...' : ''
+    }"`;
+
+    await store.logActivity({
+      shopId: shop.id,
+      type: accessDenied ? 'access_denied' : 'enquiry',
+      actorName: activeStaff?.name || String(fromPhone),
+      actorRole: activeStaff?.role || 'external',
+      actorPhone: String(fromPhone),
+      summary: whatsappReady ? summary : 'WhatsApp message received while assistant paused',
+      detail: accessDenied ? 'Blocked n8n WhatsApp request' : 'Processed by n8n WhatsApp agent',
+      channel: 'whatsapp',
+    });
+    await store.markMessageProcessed(messageId);
+
+    if (!whatsappReady) {
+      res.json({
+        ok: true,
+        duplicate: false,
+        accessAllowed: false,
+        reason: 'assistant_paused',
+        shop: { id: shop.id, name: shop.name },
+        products: [],
+      });
+      return;
+    }
+
+    if (!activeStaff) {
+      res.json({
+        ok: true,
+        duplicate: false,
+        accessAllowed: false,
+        reason: 'staff_not_authorized',
+        shop: { id: shop.id, name: shop.name },
+        products: [],
+      });
+      return;
+    }
+
+    const products = await store.getProductsForShop(shop.id);
+    res.json({
+      ok: true,
+      duplicate: false,
+      accessAllowed: true,
+      shop: { id: shop.id, name: shop.name },
+      staff: {
+        id: activeStaff.id,
+        name: activeStaff.name,
+        role: activeStaff.role,
+      },
+      products: products.map((product) => ({
+        id: product.id,
+        name: product.name,
+        packSize: product.packSize,
+        sku: product.sku,
+        sellingPrice: product.sellingPrice,
+        stockQuantity: product.stockQuantity,
+        unit: product.unit,
+        reorderLevel: product.reorderLevel,
+      })),
+    });
+  });
+
+  app.post('/api/integrations/n8n/whatsapp/inventory-update', async (req, res) => {
+    if (!authorizeN8nRequest(req, res)) return;
+
+    const {
+      fromPhone,
+      phoneNumberId,
+      toBusinessPhone,
+      productId,
+      action,
+      value,
+      reason,
+      confirmed,
+    } = req.body || {};
+    if (
+      typeof fromPhone !== 'string' ||
+      !fromPhone.trim() ||
+      fromPhone.length > 64 ||
+      (!phoneNumberId && !toBusinessPhone) ||
+      (phoneNumberId && (typeof phoneNumberId !== 'string' || phoneNumberId.length > 128)) ||
+      (toBusinessPhone &&
+        (typeof toBusinessPhone !== 'string' || toBusinessPhone.length > 64)) ||
+      typeof productId !== 'string' ||
+      !productId.trim() ||
+      !['set_selling_price', 'set_stock_quantity'].includes(action) ||
+      typeof value !== 'number' ||
+      !Number.isFinite(value) ||
+      value < 0 ||
+      (action === 'set_stock_quantity' && !Number.isInteger(value)) ||
+      typeof confirmed !== 'boolean' ||
+      (reason !== undefined && (typeof reason !== 'string' || reason.length > 300))
+    ) {
+      res.status(400).json({
+        error:
+          'fromPhone, a business phone identity, productId, a valid action and value, and confirmed are required.',
+      });
+      return;
+    }
+
+    if (!confirmed) {
+      res.status(409).json({ error: 'User confirmation is required before applying inventory changes.' });
+      return;
+    }
+
+    const shop = await resolveN8nShopIdentity({
+      phoneNumberId: phoneNumberId ? String(phoneNumberId).trim() : undefined,
+      toBusinessPhone: toBusinessPhone ? String(toBusinessPhone).trim() : undefined,
+      fromPhone: String(fromPhone),
+    });
+    if (!shop) {
+      res.status(404).json({ error: 'No matching shop is configured for this WhatsApp number.' });
+      return;
+    }
+
+    const staffMember = await store.findStaffByPhoneInShop(shop.id, String(fromPhone));
+    if (!shop.whatsappConnected || shop.whatsappConnectionStatus !== 'connected') {
+      res.status(403).json({ error: 'This shop has paused its WhatsApp assistant.' });
+      return;
+    }
+    if (!staffMember?.active) {
+      await store.logActivity({
+        shopId: shop.id,
+        type: 'access_denied',
+        actorName: String(fromPhone),
+        actorRole: 'external',
+        actorPhone: String(fromPhone),
+        summary: `Blocked n8n inventory update from unregistered/inactive number (${fromPhone})`,
+        detail: 'n8n WhatsApp agent',
+        channel: 'whatsapp',
+      });
+      res.status(403).json({ error: 'This WhatsApp number is not an active staff member for the shop.' });
+      return;
+    }
+    if (staffMember.role === 'attendant') {
+      await store.logActivity({
+        shopId: shop.id,
+        type: 'access_denied',
+        actorName: staffMember.name,
+        actorRole: staffMember.role,
+        actorPhone: staffMember.phone,
+        summary: `Denied inventory update request from Attendant ${staffMember.name}`,
+        detail: 'n8n WhatsApp agent',
+        channel: 'whatsapp',
+      });
+      res.status(403).json({ error: 'Only a Manager or Owner can modify inventory or prices.' });
+      return;
+    }
+
+    const updated = await store.updateProduct(shop.id, String(productId), {
+      ...(action === 'set_selling_price'
+        ? { sellingPrice: value }
+        : { stockQuantity: value }),
+      actorName: staffMember.name,
+      actorRole: staffMember.role,
+      channel: 'whatsapp',
+      reason: typeof reason === 'string' && reason.trim() ? reason.trim() : 'Confirmed via n8n WhatsApp agent',
+    });
+    if (!updated) {
+      res.status(404).json({ error: 'Product not found in this shop.' });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      product: {
+        id: updated.id,
+        name: updated.name,
+        packSize: updated.packSize,
+        sellingPrice: updated.sellingPrice,
+        stockQuantity: updated.stockQuantity,
+        unit: updated.unit,
+        updatedAt: updated.updatedAt,
+      },
+    });
+  });
+
+  app.post('/api/integrations/n8n/whatsapp/receipt-import', async (req, res) => {
+    if (!authorizeN8nRequest(req, res)) return;
+
+    const {
+      sourceMessageId,
+      fromPhone,
+      phoneNumberId,
+      toBusinessPhone,
+      supplierName,
+      confirmed,
+      items,
+    } = req.body || {};
+    if (
+      typeof sourceMessageId !== 'string' ||
+      !sourceMessageId.trim() ||
+      sourceMessageId.length > 256 ||
+      typeof fromPhone !== 'string' ||
+      !fromPhone.trim() ||
+      fromPhone.length > 64 ||
+      (!phoneNumberId && !toBusinessPhone) ||
+      (phoneNumberId && (typeof phoneNumberId !== 'string' || phoneNumberId.length > 128)) ||
+      (toBusinessPhone &&
+        (typeof toBusinessPhone !== 'string' || toBusinessPhone.length > 64)) ||
+      (supplierName !== undefined &&
+        (typeof supplierName !== 'string' || supplierName.length > 160)) ||
+      typeof confirmed !== 'boolean' ||
+      !Array.isArray(items) ||
+      items.length === 0
+    ) {
+      res.status(400).json({
+        error:
+          'sourceMessageId, fromPhone, a business phone identity, confirmed, and at least one receipt item are required.',
+      });
+      return;
+    }
+
+    if (!confirmed) {
+      res.status(409).json({ error: 'Staff confirmation is required before importing a receipt.' });
+      return;
+    }
+
+    const shop = await resolveN8nShopIdentity({
+      phoneNumberId: phoneNumberId ? String(phoneNumberId).trim() : undefined,
+      toBusinessPhone: toBusinessPhone ? String(toBusinessPhone).trim() : undefined,
+      fromPhone: String(fromPhone),
+    });
+    if (!shop) {
+      res.status(404).json({ error: 'No matching shop is configured for this WhatsApp number.' });
+      return;
+    }
+    if (!shop.whatsappConnected || shop.whatsappConnectionStatus !== 'connected') {
+      res.status(403).json({ error: 'This shop has paused its WhatsApp assistant.' });
+      return;
+    }
+
+    const staffMember = await store.findStaffByPhoneInShop(shop.id, String(fromPhone));
+    if (!staffMember?.active) {
+      await store.logActivity({
+        shopId: shop.id,
+        type: 'access_denied',
+        actorName: String(fromPhone),
+        actorRole: 'external',
+        actorPhone: String(fromPhone),
+        summary: `Blocked receipt import from unregistered/inactive number (${fromPhone})`,
+        detail: 'n8n WhatsApp agent',
+        channel: 'whatsapp',
+      });
+      res.status(403).json({ error: 'Only active staff can import receipts for this shop.' });
+      return;
+    }
+
+    const dedupeMessageId = `n8n-receipt:${sourceMessageId.trim()}`;
+    if (await store.isMessageProcessed(dedupeMessageId)) {
+      res.json({ ok: true, duplicate: true });
+      return;
+    }
+
+    const products = await store.getProductsForShop(shop.id);
+    const normalizedSupplier =
+      typeof supplierName === 'string' ? supplierName.trim().slice(0, 160) : '';
+    const resolvedItems: Array<{
+      item: {
+        name: string;
+        packSize?: string;
+        sku?: string;
+        category?: string;
+        quantity: number;
+        unit?: string;
+        unitCost: number;
+        sellingPrice: number;
+        expiryDate?: string | null;
+        productId?: string;
+        createNew?: boolean;
+        supplierName?: string;
+      };
+      product?: Product;
+    }> = [];
+    const ambiguousItems: Array<{
+      index: number;
+      name: string;
+      candidates: Array<{ id: string; name: string; packSize: string }>;
+    }> = [];
+
+    for (let index = 0; index < items.length; index += 1) {
+      const rawItem = items[index] as Record<string, unknown> | null;
+      if (!rawItem || typeof rawItem !== 'object') {
+        res.status(400).json({ error: `Receipt item ${index + 1} must be an object.` });
+        return;
+      }
+
+      const itemName = typeof rawItem.name === 'string' ? rawItem.name.trim() : '';
+      const packSize = typeof rawItem.packSize === 'string' ? rawItem.packSize.trim() : undefined;
+      const sku = typeof rawItem.sku === 'string' ? rawItem.sku.trim() : undefined;
+      const category =
+        typeof rawItem.category === 'string' ? rawItem.category.trim() : undefined;
+      const unit = typeof rawItem.unit === 'string' ? rawItem.unit.trim() : undefined;
+      const supplier =
+        typeof rawItem.supplierName === 'string' ? rawItem.supplierName.trim() : undefined;
+      const itemProductId =
+        typeof rawItem.productId === 'string' ? rawItem.productId.trim() : undefined;
+      const createNew =
+        typeof rawItem.createNew === 'boolean' ? rawItem.createNew : undefined;
+      const expiryDate =
+        rawItem.expiryDate === null
+          ? null
+          : typeof rawItem.expiryDate === 'string'
+            ? rawItem.expiryDate.trim()
+            : undefined;
+
+      if (
+        !itemName ||
+        itemName.length > 160 ||
+        (rawItem.packSize !== undefined && typeof rawItem.packSize !== 'string') ||
+        (packSize !== undefined && packSize.length > 80) ||
+        (rawItem.sku !== undefined && typeof rawItem.sku !== 'string') ||
+        (sku !== undefined && sku.length > 80) ||
+        (rawItem.category !== undefined && typeof rawItem.category !== 'string') ||
+        (category !== undefined && category.length > 80) ||
+        (rawItem.unit !== undefined && typeof rawItem.unit !== 'string') ||
+        (unit !== undefined && unit.length > 40) ||
+        (rawItem.supplierName !== undefined && typeof rawItem.supplierName !== 'string') ||
+        (supplier !== undefined && supplier.length > 160) ||
+        (rawItem.productId !== undefined && !itemProductId) ||
+        (rawItem.createNew !== undefined && typeof rawItem.createNew !== 'boolean') ||
+        (rawItem.expiryDate !== undefined &&
+          rawItem.expiryDate !== null &&
+          typeof rawItem.expiryDate !== 'string') ||
+        typeof rawItem.quantity !== 'number' ||
+        !Number.isSafeInteger(rawItem.quantity) ||
+        Number(rawItem.quantity) <= 0 ||
+        typeof rawItem.unitCost !== 'number' ||
+        !Number.isFinite(rawItem.unitCost) ||
+        rawItem.unitCost < 0 ||
+        typeof rawItem.sellingPrice !== 'number' ||
+        !Number.isFinite(rawItem.sellingPrice) ||
+        rawItem.sellingPrice < 0 ||
+        (expiryDate !== undefined && expiryDate !== null && !isValidExpiryDate(expiryDate))
+      ) {
+        res.status(400).json({
+          error: `Receipt item ${index + 1} has invalid fields. Name, positive integer quantity, cost, and selling price are required; expiryDate must be YYYY-MM-DD when provided.`,
+        });
+        return;
+      }
+      if (!Number.isFinite(rawItem.quantity * rawItem.unitCost)) {
+        res.status(400).json({ error: `Receipt item ${index + 1} total cost is too large.` });
+        return;
+      }
+
+      if (itemProductId && createNew) {
+        res.status(400).json({
+          error: `Receipt item ${index + 1} cannot specify both productId and createNew.`,
+        });
+        return;
+      }
+
+      let matchedProduct: Product | undefined;
+      let isAmbiguousMatch = false;
+      if (itemProductId) {
+        matchedProduct = products.find((product) => product.id === itemProductId);
+        if (!matchedProduct) {
+          res.status(404).json({ error: `Receipt item ${index + 1} product was not found in this shop.` });
+          return;
+        }
+      } else if (!createNew) {
+        const normalizedSku = sku ? normalizeProductMatchValue(sku) : '';
+        const normalizedName = normalizeProductMatchValue(itemName);
+        const normalizedPackSize = packSize ? normalizeProductMatchValue(packSize) : '';
+        let candidates = normalizedSku
+          ? products.filter((product) => normalizeProductMatchValue(product.sku) === normalizedSku)
+          : [];
+        if (candidates.length === 0) {
+          candidates = products.filter((product) => {
+            if (normalizeProductMatchValue(product.name) !== normalizedName) return false;
+            return (
+              !normalizedPackSize ||
+              normalizeProductMatchValue(product.packSize) === normalizedPackSize
+            );
+          });
+        }
+
+        if (candidates.length === 1) {
+          matchedProduct = candidates[0];
+        } else if (candidates.length > 1) {
+          isAmbiguousMatch = true;
+          ambiguousItems.push({
+            index,
+            name: itemName,
+            candidates: candidates.map((product) => ({
+              id: product.id,
+              name: product.name,
+              packSize: product.packSize,
+            })),
+          });
+        }
+      }
+
+      if (!matchedProduct && !isAmbiguousMatch && (!packSize || !unit)) {
+        res.status(400).json({
+          error: `Receipt item ${index + 1} needs packSize and unit to create a new product.`,
+        });
+        return;
+      }
+
+      resolvedItems.push({
+        item: {
+          name: itemName,
+          packSize,
+          sku,
+          category,
+          quantity: Number(rawItem.quantity),
+          unit,
+          unitCost: rawItem.unitCost,
+          sellingPrice: rawItem.sellingPrice,
+          expiryDate,
+          productId: itemProductId,
+          createNew,
+          supplierName: supplier,
+        },
+        product: matchedProduct,
+      });
+    }
+
+    if (ambiguousItems.length > 0) {
+      res.status(409).json({
+        error: 'Some receipt items match multiple existing products. Select productId or set createNew to true for those items.',
+        ambiguousItems,
+      });
+      return;
+    }
+
+    const appliedItems: Array<{
+      productId: string;
+      name: string;
+      packSize: string;
+      quantityAdded: number;
+      created: boolean;
+    }> = [];
+
+    for (const resolved of resolvedItems) {
+      const { item } = resolved;
+      const purchaseSupplier =
+        item.supplierName || normalizedSupplier || resolved.product?.supplierName || 'General Distributor';
+      let product = resolved.product;
+
+      if (!product) {
+        product = await store.createProduct(shop.id, {
+          name: item.name,
+          packSize: item.packSize!,
+          sku: item.sku || `RCPT-${crypto.randomUUID().slice(0, 8).toUpperCase()}`,
+          category: item.category || 'General',
+          costPrice: item.unitCost,
+          sellingPrice: item.sellingPrice,
+          supplierName: purchaseSupplier,
+          stockQuantity: 0,
+          unit: item.unit!,
+          reorderLevel: 5,
+          expiryDate: item.expiryDate || null,
+          actorName: staffMember.name,
+          actorRole: staffMember.role,
+          channel: 'whatsapp',
+        });
+      }
+
+      const purchaseResult = await store.recordPurchase(shop.id, {
+        productId: product.id,
+        supplierName: purchaseSupplier,
+        quantity: item.quantity,
+        unitCost: item.unitCost,
+        expiryDate: item.expiryDate,
+        note: `WhatsApp receipt ${sourceMessageId.trim()}`,
+        actorName: staffMember.name,
+        actorRole: staffMember.role,
+        channel: 'whatsapp',
+      });
+      if (!purchaseResult) {
+        res.status(404).json({ error: `Product ${product.id} disappeared before the receipt could be recorded.` });
+        return;
+      }
+
+      product = purchaseResult.product;
+      if (product.sellingPrice !== item.sellingPrice) {
+        const updated = await store.updateProduct(shop.id, product.id, {
+          sellingPrice: item.sellingPrice,
+          actorName: staffMember.name,
+          actorRole: staffMember.role,
+          channel: 'whatsapp',
+          reason: `Selling price confirmed from WhatsApp receipt ${sourceMessageId.trim()}`,
+        });
+        if (!updated) {
+          res.status(404).json({ error: `Product ${product.id} disappeared before its selling price could be updated.` });
+          return;
+        }
+        product = updated;
+      }
+
+      appliedItems.push({
+        productId: product.id,
+        name: product.name,
+        packSize: product.packSize,
+        quantityAdded: item.quantity,
+        created: !resolved.product,
+      });
+    }
+
+    await store.markMessageProcessed(dedupeMessageId);
+    res.json({
+      ok: true,
+      duplicate: false,
+      shop: { id: shop.id, name: shop.name },
+      items: appliedItems,
+    });
+  });
+
   async function handleTwilioWebhook(req: Request, res: Response) {
     try {
       const sigCheck = verifyTwilioSignature(req, req.header('x-twilio-signature'));
@@ -951,14 +1581,21 @@ export function createApiApp() {
         confirmedAction,
       } = req.body || {};
 
-      if (!fromPhone || (!messageText && !selectedProductId && !confirmedAction)) {
-        res.status(400).json({ error: 'fromPhone and messageText (or action) are required.' });
+      if (!shopId || !fromPhone || (!messageText && !selectedProductId && !confirmedAction)) {
+        res.status(400).json({
+          error: 'shopId, fromPhone, and messageText (or action) are required.',
+        });
+        return;
+      }
+
+      const authorizedShop = await authorizeShopAccess(req, res, String(shopId));
+      if (!authorizedShop) {
         return;
       }
 
       const result = await processIncomingWhatsAppEvent({
         messageId: String(messageId || `wamid.${Date.now()}`),
-        shopId: shopId ? String(shopId) : undefined,
+        shopId: authorizedShop.id,
         toBusinessPhone: toBusinessPhone ? String(toBusinessPhone) : undefined,
         fromPhone: String(fromPhone),
         messageText: String(messageText || ''),
@@ -979,8 +1616,12 @@ export function createApiApp() {
   app.post('/api/whatsapp/voice', async (req, res) => {
     try {
       const { messageId, shopId, fromPhone, audioBase64, mimeType, history } = req.body || {};
-      if (!fromPhone || !audioBase64) {
-        res.status(400).json({ error: 'fromPhone and audioBase64 are required.' });
+      if (!shopId || !fromPhone || !audioBase64) {
+        res.status(400).json({ error: 'shopId, fromPhone, and audioBase64 are required.' });
+        return;
+      }
+      const authorizedShop = await authorizeShopAccess(req, res, String(shopId));
+      if (!authorizedShop) {
         return;
       }
 
@@ -997,7 +1638,7 @@ export function createApiApp() {
 
       const result = await processIncomingWhatsAppEvent({
         messageId: String(messageId || `wamid.voice.${Date.now()}`),
-        shopId: shopId ? String(shopId) : undefined,
+        shopId: authorizedShop.id,
         fromPhone: String(fromPhone),
         messageText: transcript,
         history: Array.isArray(history) ? history : undefined,

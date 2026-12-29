@@ -83,7 +83,7 @@ export async function processIncomingWhatsAppEvent(
     };
   }
 
-  if (!shop.whatsappConnected) {
+  if (!shop.whatsappConnected || shop.whatsappConnectionStatus !== 'connected') {
     return {
       status: 'error',
       shopId: shop.id,

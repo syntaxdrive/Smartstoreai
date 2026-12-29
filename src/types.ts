@@ -18,16 +18,13 @@ export interface AuthUser {
   createdAt: string;
 }
 
-export interface AuthSessionResponse {
-  token: string;
-  user: AuthUser;
-  shops: Shop[];
-}
-
 export interface HealthStatusResponse {
   ok: boolean;
   service: string;
-  database: 'supabase' | 'local';
+  database: 'supabase' | 'local' | 'unavailable';
+  databaseConfigured?: boolean;
+  databaseIssue?: string | null;
+  supabaseAuthConfigured?: boolean;
   ai: {
     provider: 'groq' | 'gemini';
     textModel: string;
@@ -52,6 +49,9 @@ export interface Shop {
   category: string;
   whatsappNumber: string;
   whatsappPhoneNumberId?: string | null;
+  whatsappBusinessAccountId?: string | null;
+  whatsappProvider?: 'meta' | 'twilio' | null;
+  whatsappConnectionStatus?: 'not_connected' | 'pending' | 'connected';
   whatsappConnected: boolean;
   planId: SubscriptionPlanId;
   createdAt: string;

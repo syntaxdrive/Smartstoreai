@@ -7,7 +7,6 @@ import { syncWaitlistExcelFile } from './waitlistExcel.ts';
 import type { ChatHistoryTurn } from './ai.ts';
 import type {
   ActivityLog,
-  AuthUser,
   PendingConfirmation,
   Product,
   PurchaseRecord,
@@ -26,12 +25,11 @@ import type {
   WhatsAppCandidateOption,
 } from '../src/types.ts';
 
-interface StoredUserAccount {
-  id: string;
-  name: string;
-  email: string;
-  passwordHash: string;
-  createdAt: string;
+export class WhatsAppConnectionConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'WhatsAppConnectionConflictError';
+  }
 }
 
 export interface WhatsAppThreadState {
@@ -45,7 +43,6 @@ export interface WhatsAppThreadState {
 }
 
 interface DatabaseState {
-  users: StoredUserAccount[];
   shops: Shop[];
   products: Product[];
   staff: StaffMember[];
@@ -64,19 +61,6 @@ const DATA_DIR =
     : path.resolve(process.cwd(), 'data');
 const DB_FILE = path.join(DATA_DIR, 'smartstore.db.json');
 
-function minutesAgo(mins: number): string {
-  return new Date(Date.now() - mins * 60_000).toISOString();
-}
-
-function hoursAgo(hrs: number): string {
-  return new Date(Date.now() - hrs * 3_600_000).toISOString();
-}
-
-function daysFromNowDate(days: number): string {
-  const d = new Date(Date.now() + days * 86_400_000);
-  return d.toISOString().slice(0, 10);
-}
-
 export function normalizePhoneDisplay(phone: string): string {
   return phone.replace(/[\s\-()]/g, '').trim();
 }
@@ -90,642 +74,15 @@ export function canonicalPhoneKey(phone: string): string {
   return digits;
 }
 
-function hashPassword(password: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `${salt}:${derived}`;
-}
-
-function verifyPassword(password: string, storedHash: string): boolean {
-  const parts = storedHash.split(':');
-  if (parts.length !== 2) return false;
-  const [salt, expectedHex] = parts;
-  if (!salt || !expectedHex) return false;
-  const derivedHex = crypto.scryptSync(password, salt, 64).toString('hex');
-  if (derivedHex.length !== expectedHex.length) return false;
-  return crypto.timingSafeEqual(Buffer.from(derivedHex, 'utf8'), Buffer.from(expectedHex, 'utf8'));
-}
-
-function createSeedState(): DatabaseState {
-  const shop1Id = 'shop_adebayo_lagos';
-  const shop2Id = 'shop_zainab_abuja';
-
-  const shops: Shop[] = [
-    {
-      id: shop1Id,
-      ownerUserId: null,
-      isDemo: true,
-      name: 'Adebayo Provisions & Supermarket',
-      location: 'Surulere, Lagos',
-      category: 'Supermarket & Provisions',
-      whatsappNumber: '+234 803 555 0100',
-      whatsappPhoneNumberId: null,
-      whatsappConnected: true,
-      planId: 'growth',
-      createdAt: hoursAgo(240),
-    },
-    {
-      id: shop2Id,
-      ownerUserId: null,
-      isDemo: true,
-      name: 'Zainab Fresh Mart',
-      location: 'Wuse II, Abuja',
-      category: 'Mini-Mart & Groceries',
-      whatsappNumber: '+234 809 555 0200',
-      whatsappPhoneNumberId: null,
-      whatsappConnected: true,
-      planId: 'multi_branch',
-      createdAt: hoursAgo(180),
-    },
-  ];
-
-  const products: Product[] = [
-    {
-      id: 'prod_milo_400',
-      shopId: shop1Id,
-      name: 'Milo',
-      packSize: '400 g tin',
-      sku: 'MILO-400',
-      category: 'Beverages',
-      costPrice: 3950,
-      sellingPrice: 4800,
-      previousSellingPrice: 4500,
-      lastPriceUpdateAt: minutesAgo(42),
-      supplierName: 'Nestlé Nigeria Distributors',
-      stockQuantity: 12,
-      unit: 'tins',
-      reorderLevel: 5,
-      expiryDate: daysFromNowDate(180),
-      priceReviewFlag: false,
-      updatedAt: minutesAgo(42),
-      updatedBy: 'Adebayo Ogunleye',
-    },
-    {
-      id: 'prod_milo_900',
-      shopId: shop1Id,
-      name: 'Milo',
-      packSize: '900 g refill',
-      sku: 'MILO-900',
-      category: 'Beverages',
-      costPrice: 7900,
-      sellingPrice: 8500,
-      previousSellingPrice: 8000,
-      lastPriceUpdateAt: hoursAgo(72),
-      supplierName: 'Nestlé Nigeria Distributors',
-      stockQuantity: 7,
-      unit: 'packs',
-      reorderLevel: 4,
-      expiryDate: daysFromNowDate(140),
-      priceReviewFlag: true,
-      priceReviewReason: 'Supplier cost rose from ₦7,200 to ₦7,900 (margin dropped to 7.1%)',
-      updatedAt: hoursAgo(4),
-      updatedBy: 'Tunde Bakare',
-    },
-    {
-      id: 'prod_milo_sachet',
-      shopId: shop1Id,
-      name: 'Milo',
-      packSize: '20 g sachet',
-      sku: 'MILO-20G',
-      category: 'Beverages',
-      costPrice: 155,
-      sellingPrice: 200,
-      previousSellingPrice: 180,
-      lastPriceUpdateAt: hoursAgo(96),
-      supplierName: 'Nestlé Nigeria Distributors',
-      stockQuantity: 64,
-      unit: 'sachets',
-      reorderLevel: 20,
-      expiryDate: daysFromNowDate(210),
-      priceReviewFlag: false,
-      updatedAt: hoursAgo(9),
-      updatedBy: 'Tunde Bakare',
-    },
-    {
-      id: 'prod_peak_evap',
-      shopId: shop1Id,
-      name: 'Peak Evaporated Milk',
-      packSize: '160 g tin',
-      sku: 'PEAK-160',
-      category: 'Dairy',
-      costPrice: 780,
-      sellingPrice: 950,
-      previousSellingPrice: 900,
-      lastPriceUpdateAt: hoursAgo(30),
-      supplierName: 'FrieslandCampina WAMCO',
-      stockQuantity: 28,
-      unit: 'tins',
-      reorderLevel: 12,
-      expiryDate: daysFromNowDate(16),
-      priceReviewFlag: false,
-      updatedAt: hoursAgo(3),
-      updatedBy: 'Adebayo Ogunleye',
-    },
-    {
-      id: 'prod_peak_powder',
-      shopId: shop1Id,
-      name: 'Peak Milk Powder',
-      packSize: '400 g refill',
-      sku: 'PEAK-400P',
-      category: 'Dairy',
-      costPrice: 5100,
-      sellingPrice: 5400,
-      previousSellingPrice: 5000,
-      lastPriceUpdateAt: hoursAgo(120),
-      supplierName: 'FrieslandCampina WAMCO',
-      stockQuantity: 3,
-      unit: 'packs',
-      reorderLevel: 6,
-      expiryDate: daysFromNowDate(21),
-      priceReviewFlag: true,
-      priceReviewReason: 'Supplier cost rose from ₦4,600 to ₦5,100 (margin dropped to 5.6%)',
-      updatedAt: minutesAgo(18),
-      updatedBy: 'Tunde Bakare',
-    },
-    {
-      id: 'prod_indomie_onion',
-      shopId: shop1Id,
-      name: 'Indomie Onion Chicken',
-      packSize: '70 g carton (40 packs)',
-      sku: 'INDO-ONION-CTN',
-      category: 'Noodles & Pasta',
-      costPrice: 9800,
-      sellingPrice: 11500,
-      previousSellingPrice: 10800,
-      lastPriceUpdateAt: hoursAgo(48),
-      supplierName: 'Dufil Prima Foods',
-      stockQuantity: 9,
-      unit: 'cartons',
-      reorderLevel: 5,
-      expiryDate: daysFromNowDate(160),
-      priceReviewFlag: false,
-      updatedAt: hoursAgo(5),
-      updatedBy: 'Adebayo Ogunleye',
-    },
-    {
-      id: 'prod_indomie_super',
-      shopId: shop1Id,
-      name: 'Indomie Super Pack',
-      packSize: '120 g carton (40 packs)',
-      sku: 'INDO-SUPER-CTN',
-      category: 'Noodles & Pasta',
-      costPrice: 14100,
-      sellingPrice: 16200,
-      previousSellingPrice: 15500,
-      lastPriceUpdateAt: hoursAgo(36),
-      supplierName: 'Dufil Prima Foods',
-      stockQuantity: 4,
-      unit: 'cartons',
-      reorderLevel: 5,
-      expiryDate: daysFromNowDate(120),
-      priceReviewFlag: false,
-      updatedAt: hoursAgo(2),
-      updatedBy: 'Tunde Bakare',
-    },
-    {
-      id: 'prod_rice_50kg',
-      shopId: shop1Id,
-      name: 'Royal Stallion Rice',
-      packSize: '50 kg bag',
-      sku: 'RICE-STAL-50',
-      category: 'Grains & Staples',
-      costPrice: 74500,
-      sellingPrice: 82000,
-      previousSellingPrice: 79000,
-      lastPriceUpdateAt: hoursAgo(24),
-      supplierName: 'Oke-Arin Wholesale Hub',
-      stockQuantity: 2,
-      unit: 'bags',
-      reorderLevel: 4,
-      expiryDate: daysFromNowDate(240),
-      priceReviewFlag: false,
-      updatedAt: hoursAgo(1),
-      updatedBy: 'Adebayo Ogunleye',
-    },
-    {
-      id: 'prod_semovita_5kg',
-      shopId: shop1Id,
-      name: 'Golden Penny Semovita',
-      packSize: '5 kg bag',
-      sku: 'SEMO-GP-5KG',
-      category: 'Grains & Staples',
-      costPrice: 6600,
-      sellingPrice: 7800,
-      previousSellingPrice: 7500,
-      lastPriceUpdateAt: hoursAgo(70),
-      supplierName: 'Flour Mills of Nigeria',
-      stockQuantity: 11,
-      unit: 'bags',
-      reorderLevel: 4,
-      expiryDate: daysFromNowDate(-4),
-      priceReviewFlag: false,
-      updatedAt: hoursAgo(6),
-      updatedBy: 'Tunde Bakare',
-    },
-    {
-      id: 'prod_kings_oil',
-      shopId: shop1Id,
-      name: "Devon King's Cooking Oil",
-      packSize: '5 L keg',
-      sku: 'KINGS-5L',
-      category: 'Cooking Essentials',
-      costPrice: 14500,
-      sellingPrice: 16800,
-      previousSellingPrice: 16000,
-      lastPriceUpdateAt: hoursAgo(50),
-      supplierName: 'PZ Wilmar Distributors',
-      stockQuantity: 6,
-      unit: 'kegs',
-      reorderLevel: 3,
-      expiryDate: daysFromNowDate(195),
-      priceReviewFlag: false,
-      updatedAt: hoursAgo(8),
-      updatedBy: 'Adebayo Ogunleye',
-    },
-    {
-      id: 'prod_coke_crate',
-      shopId: shop1Id,
-      name: 'Coca-Cola 50 cl',
-      packSize: 'Crate (24 bottles)',
-      sku: 'COKE-50CL-CRT',
-      category: 'Soft Drinks',
-      costPrice: 6100,
-      sellingPrice: 7200,
-      previousSellingPrice: 6800,
-      lastPriceUpdateAt: hoursAgo(60),
-      supplierName: 'NBC Bottling Depot',
-      stockQuantity: 15,
-      unit: 'crates',
-      reorderLevel: 6,
-      expiryDate: daysFromNowDate(95),
-      priceReviewFlag: false,
-      updatedAt: hoursAgo(12),
-      updatedBy: 'Tunde Bakare',
-    },
-    {
-      id: 'prod_ariel_800',
-      shopId: shop1Id,
-      name: 'Ariel Detergent',
-      packSize: '800 g pack',
-      sku: 'ARIEL-800',
-      category: 'Household Care',
-      costPrice: 2550,
-      sellingPrice: 3100,
-      previousSellingPrice: 2950,
-      lastPriceUpdateAt: hoursAgo(90),
-      supplierName: 'Procter & Gamble Trade',
-      stockQuantity: 0,
-      unit: 'packs',
-      reorderLevel: 5,
-      expiryDate: null,
-      priceReviewFlag: false,
-      updatedAt: minutesAgo(55),
-      updatedBy: 'Tunde Bakare',
-    },
-    {
-      id: 'prod_hypo_1l',
-      shopId: shop1Id,
-      name: 'Hypo Bleach',
-      packSize: '1 L bottle',
-      sku: 'HYPO-1L',
-      category: 'Household Care',
-      costPrice: 1180,
-      sellingPrice: 1450,
-      previousSellingPrice: 1350,
-      lastPriceUpdateAt: hoursAgo(110),
-      supplierName: 'Tolaram Group Depot',
-      stockQuantity: 19,
-      unit: 'bottles',
-      reorderLevel: 8,
-      expiryDate: daysFromNowDate(280),
-      priceReviewFlag: false,
-      updatedAt: hoursAgo(14),
-      updatedBy: 'Adebayo Ogunleye',
-    },
-    {
-      id: 'prod_z_milo_400',
-      shopId: shop2Id,
-      name: 'Milo',
-      packSize: '400 g tin',
-      sku: 'ZFM-MILO-400',
-      category: 'Beverages',
-      costPrice: 4200,
-      sellingPrice: 5100,
-      previousSellingPrice: 4900,
-      lastPriceUpdateAt: hoursAgo(2),
-      supplierName: 'Abuja Central Distributors',
-      stockQuantity: 20,
-      unit: 'tins',
-      reorderLevel: 6,
-      expiryDate: daysFromNowDate(160),
-      priceReviewFlag: false,
-      updatedAt: hoursAgo(2),
-      updatedBy: 'Zainab Musa',
-    },
-    {
-      id: 'prod_z_rice_50kg',
-      shopId: shop2Id,
-      name: 'Mama Gold Rice',
-      packSize: '50 kg bag',
-      sku: 'ZFM-RICE-50',
-      category: 'Grains & Staples',
-      costPrice: 77500,
-      sellingPrice: 85500,
-      previousSellingPrice: 83000,
-      lastPriceUpdateAt: hoursAgo(5),
-      supplierName: 'Northern Agro Supply',
-      stockQuantity: 5,
-      unit: 'bags',
-      reorderLevel: 3,
-      expiryDate: daysFromNowDate(220),
-      priceReviewFlag: false,
-      updatedAt: hoursAgo(5),
-      updatedBy: 'Zainab Musa',
-    },
-    {
-      id: 'prod_z_indomie',
-      shopId: shop2Id,
-      name: 'Indomie Chicken Flavour',
-      packSize: '70 g carton (40 packs)',
-      sku: 'ZFM-INDO-CTN',
-      category: 'Noodles & Pasta',
-      costPrice: 10200,
-      sellingPrice: 12000,
-      previousSellingPrice: 11500,
-      lastPriceUpdateAt: hoursAgo(7),
-      supplierName: 'Dufil Abuja Depot',
-      stockQuantity: 14,
-      unit: 'cartons',
-      reorderLevel: 5,
-      expiryDate: daysFromNowDate(180),
-      priceReviewFlag: false,
-      updatedAt: hoursAgo(7),
-      updatedBy: 'Ibrahim Sani',
-    },
-    {
-      id: 'prod_z_hollandia',
-      shopId: shop2Id,
-      name: 'Hollandia Yoghurt',
-      packSize: '1 L pack',
-      sku: 'ZFM-HOLL-1L',
-      category: 'Dairy',
-      costPrice: 1950,
-      sellingPrice: 2200,
-      previousSellingPrice: 2000,
-      lastPriceUpdateAt: hoursAgo(40),
-      supplierName: 'Chi Limited Abuja',
-      stockQuantity: 3,
-      unit: 'packs',
-      reorderLevel: 8,
-      expiryDate: daysFromNowDate(9),
-      priceReviewFlag: true,
-      priceReviewReason: 'Supplier cost rose from ₦1,700 to ₦1,950 (margin dropped to 11.4%)',
-      updatedAt: hoursAgo(1),
-      updatedBy: 'Ibrahim Sani',
-    },
-  ];
-
-  const staff: StaffMember[] = [
-    {
-      id: 'staff_adebayo',
-      shopId: shop1Id,
-      name: 'Adebayo Ogunleye',
-      phone: '+2348031110001',
-      role: 'owner',
-      active: true,
-      createdAt: hoursAgo(240),
-    },
-    {
-      id: 'staff_tunde',
-      shopId: shop1Id,
-      name: 'Tunde Bakare',
-      phone: '+2348031110002',
-      role: 'manager',
-      active: true,
-      createdAt: hoursAgo(200),
-    },
-    {
-      id: 'staff_chinedu',
-      shopId: shop1Id,
-      name: 'Chinedu Okafor',
-      phone: '+2348031110003',
-      role: 'attendant',
-      active: true,
-      createdAt: hoursAgo(160),
-    },
-    {
-      id: 'staff_amina',
-      shopId: shop1Id,
-      name: 'Amina Yusuf',
-      phone: '+2348031110004',
-      role: 'attendant',
-      active: true,
-      createdAt: hoursAgo(120),
-    },
-    {
-      id: 'staff_zainab',
-      shopId: shop2Id,
-      name: 'Zainab Musa',
-      phone: '+2348092220001',
-      role: 'owner',
-      active: true,
-      createdAt: hoursAgo(180),
-    },
-    {
-      id: 'staff_ibrahim',
-      shopId: shop2Id,
-      name: 'Ibrahim Sani',
-      phone: '+2348092220002',
-      role: 'attendant',
-      active: true,
-      createdAt: hoursAgo(150),
-    },
-  ];
-
-  const purchases: PurchaseRecord[] = [
-    {
-      id: 'pur_1',
-      shopId: shop1Id,
-      productId: 'prod_milo_900',
-      productName: 'Milo (900 g refill)',
-      supplierName: 'Nestlé Nigeria Distributors',
-      quantity: 10,
-      unit: 'packs',
-      unitCost: 7900,
-      previousCostPrice: 7200,
-      totalCost: 79000,
-      costIncreased: true,
-      note: 'New restock invoice — supplier increased price by ₦700/pack',
-      recordedBy: 'Tunde Bakare',
-      createdAt: hoursAgo(4),
-    },
-    {
-      id: 'pur_2',
-      shopId: shop1Id,
-      productId: 'prod_peak_powder',
-      productName: 'Peak Milk Powder (400 g refill)',
-      supplierName: 'FrieslandCampina WAMCO',
-      quantity: 8,
-      unit: 'packs',
-      unitCost: 5100,
-      previousCostPrice: 4600,
-      totalCost: 40800,
-      costIncreased: true,
-      note: 'Dairy wholesale restock',
-      recordedBy: 'Adebayo Ogunleye',
-      createdAt: hoursAgo(18),
-    },
-    {
-      id: 'pur_3',
-      shopId: shop1Id,
-      productId: 'prod_milo_400',
-      productName: 'Milo (400 g tin)',
-      supplierName: 'Nestlé Nigeria Distributors',
-      quantity: 18,
-      unit: 'tins',
-      unitCost: 3950,
-      previousCostPrice: 3750,
-      totalCost: 71100,
-      costIncreased: true,
-      note: 'Selling price reviewed to ₦4,800',
-      recordedBy: 'Adebayo Ogunleye',
-      createdAt: hoursAgo(26),
-    },
-  ];
-
-  const stockLosses: StockLossRecord[] = [
-    {
-      id: 'loss_1',
-      shopId: shop1Id,
-      productId: 'prod_peak_evap',
-      productName: 'Peak Evaporated Milk (160 g tin)',
-      lossType: 'damaged',
-      quantity: 3,
-      unit: 'tins',
-      unitCost: 780,
-      estimatedLossValue: 2340,
-      reason: 'Dented tins during shelf restocking',
-      recordedBy: 'Tunde Bakare',
-      createdAt: hoursAgo(14),
-    },
-    {
-      id: 'loss_2',
-      shopId: shop1Id,
-      productId: 'prod_semovita_5kg',
-      productName: 'Golden Penny Semovita (5 kg bag)',
-      lossType: 'expired',
-      quantity: 1,
-      unit: 'bags',
-      unitCost: 6600,
-      estimatedLossValue: 6600,
-      reason: 'Removed torn/expired bag from back store',
-      recordedBy: 'Adebayo Ogunleye',
-      createdAt: hoursAgo(36),
-    },
-  ];
-
-  const notifications: StaffNotification[] = [
-    {
-      id: 'notif_1',
-      shopId: shop1Id,
-      type: 'price_change',
-      title: 'Price updated: Milo (400 g tin)',
-      message: 'Adebayo Ogunleye changed selling price from ₦4,500 to ₦4,800. Synced immediately to WhatsApp.',
-      actorName: 'Adebayo Ogunleye',
-      read: false,
-      createdAt: minutesAgo(42),
-    },
-    {
-      id: 'notif_2',
-      shopId: shop1Id,
-      type: 'price_review',
-      title: 'Price review recommended (2 items)',
-      message: 'Milo 900 g refill and Peak Milk Powder 400 g had supplier cost increases.',
-      actorName: 'Sabi AI Price Assistant',
-      read: false,
-      createdAt: hoursAgo(4),
-    },
-  ];
-
-  const activities: ActivityLog[] = [
-    {
-      id: 'act_1',
-      shopId: shop1Id,
-      type: 'enquiry',
-      actorName: 'Chinedu Okafor',
-      actorRole: 'attendant',
-      actorPhone: '+2348031110003',
-      productId: 'prod_milo_400',
-      productName: 'Milo (400 g tin)',
-      summary: 'Checked price & stock for Milo 400 g tin',
-      detail: 'Returned ₦4,800 · 12 tins in stock',
-      channel: 'whatsapp',
-      createdAt: minutesAgo(12),
-    },
-    {
-      id: 'act_2',
-      shopId: shop1Id,
-      type: 'stock_adjustment',
-      actorName: 'Tunde Bakare',
-      actorRole: 'manager',
-      productId: 'prod_peak_powder',
-      productName: 'Peak Milk Powder (400 g refill)',
-      summary: 'Sold 4 packs · Stock reduced from 7 to 3 packs',
-      detail: 'Triggered low-stock alert (reorder level: 6 packs)',
-      channel: 'dashboard',
-      createdAt: minutesAgo(18),
-    },
-    {
-      id: 'act_3',
-      shopId: shop1Id,
-      type: 'price_change',
-      actorName: 'Adebayo Ogunleye',
-      actorRole: 'owner',
-      productId: 'prod_milo_400',
-      productName: 'Milo (400 g tin)',
-      summary: 'Updated selling price from ₦4,500 to ₦4,800',
-      detail: 'Notified authorised staff · Previous price recorded',
-      channel: 'dashboard',
-      createdAt: minutesAgo(42),
-    },
-    {
-      id: 'act_4',
-      shopId: shop1Id,
-      type: 'stock_loss',
-      actorName: 'Tunde Bakare',
-      actorRole: 'manager',
-      productId: 'prod_peak_evap',
-      productName: 'Peak Evaporated Milk (160 g tin)',
-      summary: 'Recorded 3 tins damaged (₦2,340 cost loss)',
-      detail: 'Dented tins during shelf restocking',
-      channel: 'dashboard',
-      createdAt: hoursAgo(14),
-    },
-    {
-      id: 'act_5',
-      shopId: shop2Id,
-      type: 'enquiry',
-      actorName: 'Ibrahim Sani',
-      actorRole: 'attendant',
-      actorPhone: '+2348092220002',
-      productId: 'prod_z_milo_400',
-      productName: 'Milo (400 g tin)',
-      summary: 'Checked price for Milo 400 g tin',
-      detail: 'Returned ₦5,100 · 20 tins in stock',
-      channel: 'whatsapp',
-      createdAt: minutesAgo(25),
-    },
-  ];
-
+function createEmptyState(): DatabaseState {
   return {
-    users: [],
-    shops,
-    products,
-    staff,
-    activities,
-    purchases,
-    stockLosses,
-    notifications,
+    shops: [],
+    products: [],
+    staff: [],
+    activities: [],
+    purchases: [],
+    stockLosses: [],
+    notifications: [],
     processedMessageIds: [],
     waitlist: [],
     whatsappThreads: {},
@@ -775,6 +132,18 @@ function rowToShop(row: Record<string, unknown>): Shop {
     whatsappPhoneNumberId: row.whatsapp_phone_number_id
       ? String(row.whatsapp_phone_number_id)
       : null,
+    whatsappBusinessAccountId: row.whatsapp_business_account_id
+      ? String(row.whatsapp_business_account_id)
+      : null,
+    whatsappProvider:
+      row.whatsapp_provider === 'meta' || row.whatsapp_provider === 'twilio'
+        ? row.whatsapp_provider
+        : null,
+    whatsappConnectionStatus:
+      row.whatsapp_connection_status === 'pending' ||
+      row.whatsapp_connection_status === 'connected'
+        ? row.whatsapp_connection_status
+        : 'not_connected',
     whatsappConnected: row.whatsapp_connected !== false,
     planId: (String(row.plan_id || 'starter') as SubscriptionPlanId),
     createdAt: String(row.created_at),
@@ -791,6 +160,9 @@ function shopToRow(shop: Shop) {
     category: shop.category,
     whatsapp_number: shop.whatsappNumber,
     whatsapp_phone_number_id: shop.whatsappPhoneNumberId ?? null,
+    whatsapp_business_account_id: shop.whatsappBusinessAccountId ?? null,
+    whatsapp_provider: shop.whatsappProvider ?? null,
+    whatsapp_connection_status: shop.whatsappConnectionStatus ?? 'not_connected',
     whatsapp_connected: shop.whatsappConnected,
     plan_id: shop.planId,
     created_at: shop.createdAt,
@@ -1020,7 +392,7 @@ function rowToWaitlist(row: Record<string, unknown>): WaitlistEntry {
 
 class SmartStoreRepository {
   private state: DatabaseState;
-  private supabaseSeedPromise: Promise<boolean> | null = null;
+  private supabaseReadyPromise: Promise<boolean> | null = null;
   private supabaseReady = false;
   private supabaseIssue: string | null = null;
 
@@ -1035,36 +407,32 @@ class SmartStoreRepository {
         const raw = fs.readFileSync(DB_FILE, 'utf-8');
         const parsed = JSON.parse(raw) as Partial<DatabaseState>;
         if (parsed && Array.isArray(parsed.shops) && Array.isArray(parsed.products)) {
-          const seed = createSeedState();
+          const empty = createEmptyState();
           return {
-            users: Array.isArray(parsed.users) ? parsed.users : [],
             shops: parsed.shops.map((s) => ({
               ...s,
-              isDemo:
-                s.isDemo !== undefined
-                  ? s.isDemo
-                  : s.id === 'shop_adebayo_lagos' || s.id === 'shop_zainab_abuja',
               ownerUserId: s.ownerUserId ?? null,
               whatsappPhoneNumberId: s.whatsappPhoneNumberId ?? null,
+              whatsappBusinessAccountId: s.whatsappBusinessAccountId ?? null,
+              whatsappProvider: s.whatsappProvider ?? null,
+              whatsappConnectionStatus: s.whatsappConnectionStatus ?? 'not_connected',
             })),
             products: parsed.products.map((p) => migrateProduct(p)),
-            staff: parsed.staff || [],
-            activities: parsed.activities || [],
-            purchases: parsed.purchases || seed.purchases,
-            stockLosses: parsed.stockLosses || seed.stockLosses,
-            notifications: parsed.notifications || seed.notifications,
-            processedMessageIds: parsed.processedMessageIds || [],
-            waitlist: Array.isArray(parsed.waitlist) ? parsed.waitlist : seed.waitlist,
-            whatsappThreads: parsed.whatsappThreads || {},
+            staff: parsed.staff || empty.staff,
+            activities: parsed.activities || empty.activities,
+            purchases: parsed.purchases || empty.purchases,
+            stockLosses: parsed.stockLosses || empty.stockLosses,
+            notifications: parsed.notifications || empty.notifications,
+            processedMessageIds: parsed.processedMessageIds || empty.processedMessageIds,
+            waitlist: Array.isArray(parsed.waitlist) ? parsed.waitlist : empty.waitlist,
+            whatsappThreads: parsed.whatsappThreads || empty.whatsappThreads,
           };
         }
       }
     } catch (err) {
-      console.error('Failed to load store file, recreating seed state:', err);
+      console.error('Failed to load local store file:', err);
     }
-    const seed = createSeedState();
-    this.persistLocal(seed);
-    return seed;
+    return createEmptyState();
   }
 
   private persistLocal(nextState: DatabaseState = this.state): void {
@@ -1078,7 +446,7 @@ class SmartStoreRepository {
     }
   }
 
-  private async ensureSupabaseSeeded(): Promise<boolean> {
+  private async ensureSupabaseReady(): Promise<boolean> {
     const sb = getSupabaseAdmin();
     if (!sb) {
       this.supabaseReady = false;
@@ -1088,42 +456,20 @@ class SmartStoreRepository {
     if (this.supabaseReady) {
       return true;
     }
-    if (this.supabaseSeedPromise) {
-      return this.supabaseSeedPromise;
+    if (this.supabaseReadyPromise) {
+      return this.supabaseReadyPromise;
     }
 
-    this.supabaseSeedPromise = (async () => {
-      const { count, error } = await sb
+    this.supabaseReadyPromise = (async () => {
+      const { error } = await sb
         .from('shops')
-        .select('id', { count: 'exact', head: true });
+        .select('id,whatsapp_provider,whatsapp_connection_status')
+        .limit(1);
 
       if (error) {
         this.supabaseIssue = `Supabase schema not ready (${error.message}). Run supabase/schema.sql in Supabase SQL Editor.`;
         console.warn(this.supabaseIssue);
         return false;
-      }
-
-      if ((count ?? 0) === 0) {
-        const seed = createSeedState();
-        const seedSteps = [
-          await sb.from('shops').upsert(seed.shops.map(shopToRow)),
-          await sb.from('products').upsert(seed.products.map(productToRow)),
-          await sb.from('staff').upsert(seed.staff.map(staffToRow)),
-          await sb.from('purchases').upsert(seed.purchases.map(purchaseToRow)),
-          await sb.from('stock_losses').upsert(seed.stockLosses.map(lossToRow)),
-          await sb.from('staff_notifications').upsert(seed.notifications.map(notificationToRow)),
-          await sb.from('activities').upsert(seed.activities.map(activityToRow)),
-        ];
-
-        const failed = seedSteps.find((step) => step.error);
-        if (failed?.error) {
-          const msg = failed.error.message;
-          this.supabaseIssue = msg.includes('schema cache') || msg.includes('does not exist')
-            ? 'Supabase tables not created yet. Run supabase/schema.sql in your Supabase SQL Editor.'
-            : `Supabase write blocked (${msg}). Ensure SUPABASE_SERVICE_ROLE_KEY is your service_role secret key.`;
-          console.warn(this.supabaseIssue);
-          return false;
-        }
       }
 
       this.supabaseReady = true;
@@ -1132,35 +478,62 @@ class SmartStoreRepository {
     })()
       .catch((err) => {
         this.supabaseIssue = err instanceof Error ? err.message : 'Supabase connection failed.';
-        console.warn('Supabase seed/connect check failed:', this.supabaseIssue);
+        console.warn('Supabase connection check failed:', this.supabaseIssue);
         return false;
       })
       .finally(() => {
-        this.supabaseSeedPromise = null;
+        this.supabaseReadyPromise = null;
       });
 
-    return this.supabaseSeedPromise;
+    return this.supabaseReadyPromise;
   }
 
   private async getActiveSupabase(): Promise<SupabaseClient | null> {
     const sb = getSupabaseAdmin();
-    if (!sb) return null;
-    const ready = await this.ensureSupabaseSeeded();
+    const hosted = Boolean(
+      process.env.VERCEL ||
+      process.env.VERCEL_ENV ||
+      process.env.NODE_ENV === 'production'
+    );
+    if (!sb) {
+      if (hosted) {
+        throw new Error('Supabase is required for hosted use. Configure SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.');
+      }
+      return null;
+    }
+    const ready = await this.ensureSupabaseReady();
+    if (!ready && hosted) {
+      throw new Error(this.supabaseIssue || 'Supabase is not ready.');
+    }
     return ready ? sb : null;
   }
 
   public async getDatabaseStatus(): Promise<{
-    mode: 'supabase' | 'local';
+    mode: 'supabase' | 'local' | 'unavailable';
     configured: boolean;
     issue: string | null;
   }> {
     const configured = isSupabaseConfigured();
     if (!configured) {
-      return { mode: 'local', configured: false, issue: null };
+      const hosted = Boolean(
+        process.env.VERCEL ||
+        process.env.VERCEL_ENV ||
+        process.env.NODE_ENV === 'production'
+      );
+      return {
+        mode: hosted ? 'unavailable' : 'local',
+        configured: false,
+        issue: hosted ? 'Configure Supabase before accepting live shop data.' : null,
+      };
     }
-    const sb = await this.getActiveSupabase();
+    const ready = await this.ensureSupabaseReady();
+    const hosted = Boolean(
+      process.env.VERCEL ||
+      process.env.VERCEL_ENV ||
+      process.env.NODE_ENV === 'production'
+    );
     return {
-      mode: sb ? 'supabase' : 'local',
+      mode: ready ? 'supabase' : hosted ? 'unavailable' : 'local',
       configured: true,
       issue: this.supabaseIssue,
     };
@@ -1170,163 +543,35 @@ class SmartStoreRepository {
     return normalizePhoneDisplay(phone);
   }
 
-  // ---------- User Accounts (Owner Auth) ----------
-  public async registerUserAccount(input: {
-    name: string;
-    email: string;
-    password: string;
-  }): Promise<{ user?: AuthUser; error?: string }> {
-    const cleanEmail = input.email.trim().toLowerCase();
-    const cleanName = input.name.trim();
-    if (!cleanName || !cleanEmail || input.password.length < 6) {
-      return { error: 'Name, valid email, and a password of at least 6 characters are required.' };
-    }
-
-    const userRecord: StoredUserAccount = {
-      id: `usr_${crypto.randomUUID().slice(0, 12)}`,
-      name: cleanName,
-      email: cleanEmail,
-      passwordHash: hashPassword(input.password),
-      createdAt: new Date().toISOString(),
-    };
-
-    const sb = await this.getActiveSupabase();
-    if (sb) {
-      const { data: existing } = await sb
-        .from('app_users')
-        .select('id')
-        .eq('email', cleanEmail)
-        .maybeSingle();
-
-      if (existing) {
-        return { error: 'An account with this email already exists. Please sign in.' };
-      }
-
-      const { error } = await sb.from('app_users').insert({
-        id: userRecord.id,
-        name: userRecord.name,
-        email: userRecord.email,
-        password_hash: userRecord.passwordHash,
-        created_at: userRecord.createdAt,
-      });
-
-      if (error) {
-        return { error: `Could not create account: ${error.message}` };
-      }
-    } else {
-      const existing = this.state.users.find((u) => u.email === cleanEmail);
-      if (existing) {
-        return { error: 'An account with this email already exists. Please sign in.' };
-      }
-      this.state.users.push(userRecord);
-      this.persistLocal();
-    }
-
-    return {
-      user: {
-        id: userRecord.id,
-        name: userRecord.name,
-        email: userRecord.email,
-        createdAt: userRecord.createdAt,
-      },
-    };
-  }
-
-  public async loginUserAccount(
-    email: string,
-    password: string
-  ): Promise<{ user?: AuthUser; error?: string }> {
-    const cleanEmail = email.trim().toLowerCase();
-    const sb = await this.getActiveSupabase();
-    let found: StoredUserAccount | undefined;
-
-    if (sb) {
-      const { data } = await sb
-        .from('app_users')
-        .select('*')
-        .eq('email', cleanEmail)
-        .maybeSingle();
-
-      if (data) {
-        found = {
-          id: String(data.id),
-          name: String(data.name),
-          email: String(data.email),
-          passwordHash: String(data.password_hash),
-          createdAt: String(data.created_at),
-        };
-      }
-    } else {
-      found = this.state.users.find((u) => u.email === cleanEmail);
-    }
-
-    if (!found || !verifyPassword(password, found.passwordHash)) {
-      return { error: 'Invalid email or password.' };
-    }
-
-    return {
-      user: {
-        id: found.id,
-        name: found.name,
-        email: found.email,
-        createdAt: found.createdAt,
-      },
-    };
-  }
-
-  public async getUserById(userId: string): Promise<AuthUser | undefined> {
-    const sb = await this.getActiveSupabase();
-    if (sb) {
-      const { data } = await sb.from('app_users').select('*').eq('id', userId).maybeSingle();
-      if (!data) return undefined;
-      return {
-        id: String(data.id),
-        name: String(data.name),
-        email: String(data.email),
-        createdAt: String(data.created_at),
-      };
-    }
-
-    const found = this.state.users.find((u) => u.id === userId);
-    if (!found) return undefined;
-    return {
-      id: found.id,
-      name: found.name,
-      email: found.email,
-      createdAt: found.createdAt,
-    };
-  }
-
   // ---------- Shops ----------
   public async getAccessibleShops(userId?: string): Promise<Shop[]> {
     const sb = await this.getActiveSupabase();
     let shops: Shop[];
 
     if (sb) {
-      const { data } = await sb.from('shops').select('*').order('created_at', { ascending: true });
+      const { data, error } = await sb
+        .from('shops')
+        .select('*')
+        .order('created_at', { ascending: true });
+      if (error) throw new Error(`Could not load shops: ${error.message}`);
       shops = (data || []).map((r) => rowToShop(r as Record<string, unknown>));
     } else {
       shops = [...this.state.shops];
     }
 
-    const filtered = shops.filter(
-      (s) => s.isDemo || (userId && s.ownerUserId && s.ownerUserId === userId)
-    );
-    // Put user's own shops first if signed in
-    if (userId) {
-      filtered.sort((a, b) => {
-        const aOwn = a.ownerUserId === userId ? 0 : 1;
-        const bOwn = b.ownerUserId === userId ? 0 : 1;
-        return aOwn - bOwn;
-      });
-    }
-    return filtered;
+    if (!userId) return [];
+    return shops.filter((shop) => shop.ownerUserId === userId);
   }
 
   public async getShopById(shopId: string): Promise<Shop | undefined> {
     const sb = await this.getActiveSupabase();
     if (sb) {
-      const { data } = await sb.from('shops').select('*').eq('id', shopId).maybeSingle();
+      const { data, error } = await sb
+        .from('shops')
+        .select('*')
+        .eq('id', shopId)
+        .maybeSingle();
+      if (error) throw new Error(`Could not load shop: ${error.message}`);
       return data ? rowToShop(data as Record<string, unknown>) : undefined;
     }
     return this.state.shops.find((s) => s.id === shopId);
@@ -1350,24 +595,29 @@ class SmartStoreRepository {
     } else {
       shops = this.state.shops;
     }
+    shops = shops.filter((shop) => !shop.isDemo && Boolean(shop.ownerUserId));
 
     if (params.phoneNumberId) {
-      const byPid = shops.find((s) => s.whatsappPhoneNumberId === params.phoneNumberId);
+      const byPid = shops.find(
+        (s) =>
+          s.whatsappPhoneNumberId === params.phoneNumberId &&
+          s.whatsappConnectionStatus === 'connected'
+      );
       if (byPid) return byPid;
     }
 
     if (params.toBusinessPhone) {
       const targetKey = canonicalPhoneKey(params.toBusinessPhone);
-      const byPhone = shops.find((s) => canonicalPhoneKey(s.whatsappNumber) === targetKey);
+      const byPhone = shops.find(
+        (s) =>
+          canonicalPhoneKey(s.whatsappNumber) === targetKey &&
+          s.whatsappConnectionStatus === 'connected'
+      );
       if (byPhone) return byPhone;
     }
 
-    // Fallback 1: Meta default Phone Number ID env var
-    if (params.phoneNumberId && process.env.WHATSAPP_PHONE_NUMBER_ID?.trim() === params.phoneNumberId) {
-      const nonDemo = shops.find((s) => !s.isDemo && s.whatsappConnected);
-      if (nonDemo) return nonDemo;
-      return shops.find((s) => s.whatsappConnected);
-    }
+    // A supplied business identity must resolve exactly; never route it by sender alone.
+    if (params.phoneNumberId || params.toBusinessPhone) return undefined;
 
     // Fallback 2: Shared Twilio Sandbox routing — match the sender's registered staff phone to their shop
     if (params.fromPhone) {
@@ -1390,9 +640,6 @@ class SmartStoreRepository {
         const matchingShops = shops.filter((s) => matchingShopIds.has(s.id));
         if (matchingShops.length > 0) {
           matchingShops.sort((a, b) => {
-            const aDemo = a.isDemo ? 1 : 0;
-            const bDemo = b.isDemo ? 1 : 0;
-            if (aDemo !== bDemo) return aDemo - bDemo;
             return (b.whatsappConnected ? 1 : 0) - (a.whatsappConnected ? 1 : 0);
           });
           return matchingShops[0];
@@ -1404,13 +651,11 @@ class SmartStoreRepository {
   }
 
   public async createShop(input: {
-    ownerUserId?: string | null;
-    isDemo?: boolean;
+    ownerUserId: string;
     name: string;
     location: string;
     category: string;
     whatsappNumber: string;
-    whatsappPhoneNumberId?: string | null;
     ownerName: string;
     ownerPhone: string;
     planId: SubscriptionPlanId;
@@ -1419,14 +664,17 @@ class SmartStoreRepository {
     const now = new Date().toISOString();
     const shop: Shop = {
       id,
-      ownerUserId: input.ownerUserId ?? null,
-      isDemo: input.isDemo !== undefined ? input.isDemo : !input.ownerUserId,
+      ownerUserId: input.ownerUserId,
+      isDemo: false,
       name: input.name.trim(),
       location: input.location.trim(),
       category: input.category.trim() || 'Supermarket & Provisions',
       whatsappNumber: input.whatsappNumber.trim(),
-      whatsappPhoneNumberId: input.whatsappPhoneNumberId?.trim() || null,
-      whatsappConnected: true,
+      whatsappPhoneNumberId: null,
+      whatsappBusinessAccountId: null,
+      whatsappProvider: null,
+      whatsappConnectionStatus: 'not_connected',
+      whatsappConnected: false,
       planId: input.planId || 'starter',
       createdAt: now,
     };
@@ -1455,9 +703,23 @@ class SmartStoreRepository {
 
     const sb = await this.getActiveSupabase();
     if (sb) {
-      await sb.from('shops').insert(shopToRow(shop));
-      await sb.from('staff').insert(staffToRow(owner));
-      await sb.from('activities').insert(activityToRow(activity));
+      const { error: shopError } = await sb.from('shops').insert(shopToRow(shop));
+      if (shopError) throw new Error(`Could not create shop: ${shopError.message}`);
+
+      const { error: staffError } = await sb.from('staff').insert(staffToRow(owner));
+      if (staffError) {
+        await sb.from('shops').delete().eq('id', id);
+        throw new Error(`Could not create shop owner access: ${staffError.message}`);
+      }
+
+      const { error: activityError } = await sb
+        .from('activities')
+        .insert(activityToRow(activity));
+      if (activityError) {
+        await sb.from('staff').delete().eq('id', owner.id).eq('shop_id', id);
+        await sb.from('shops').delete().eq('id', id);
+        throw new Error(`Could not finish shop setup: ${activityError.message}`);
+      }
     } else {
       this.state.shops.push(shop);
       this.state.staff.push(owner);
@@ -1473,7 +735,7 @@ class SmartStoreRepository {
     patch: Partial<
       Pick<
         Shop,
-        'whatsappNumber' | 'whatsappPhoneNumberId' | 'whatsappConnected' | 'planId' | 'name' | 'location'
+        'whatsappNumber' | 'whatsappConnected' | 'planId' | 'name' | 'location'
       >
     >
   ): Promise<Shop | undefined> {
@@ -1484,11 +746,6 @@ class SmartStoreRepository {
     if (typeof patch.location === 'string' && patch.location.trim()) shop.location = patch.location.trim();
     if (typeof patch.whatsappNumber === 'string' && patch.whatsappNumber.trim()) {
       shop.whatsappNumber = patch.whatsappNumber.trim();
-    }
-    if (patch.whatsappPhoneNumberId !== undefined) {
-      shop.whatsappPhoneNumberId = patch.whatsappPhoneNumberId
-        ? patch.whatsappPhoneNumberId.trim()
-        : null;
     }
     if (typeof patch.whatsappConnected === 'boolean') {
       shop.whatsappConnected = patch.whatsappConnected;
@@ -1508,15 +765,74 @@ class SmartStoreRepository {
     return shop;
   }
 
+  public async updateWhatsAppConnection(
+    shopId: string,
+    connection: {
+      provider: 'meta' | 'twilio' | null;
+      status: 'not_connected' | 'pending' | 'connected';
+      phoneNumberId?: string | null;
+      businessAccountId?: string | null;
+      businessPhoneNumber?: string | null;
+    }
+  ): Promise<Shop | undefined> {
+    const shop = await this.getShopById(shopId);
+    if (!shop) return undefined;
+
+    const sb = await this.getActiveSupabase();
+    if (
+      sb &&
+      connection.status === 'connected' &&
+      connection.phoneNumberId
+    ) {
+      const { data, error } = await sb
+        .from('shops')
+        .select('id')
+        .eq('whatsapp_phone_number_id', connection.phoneNumberId)
+        .neq('id', shopId)
+        .maybeSingle();
+      if (error) throw new Error(`Could not check WhatsApp number ownership: ${error.message}`);
+      if (data) {
+        throw new WhatsAppConnectionConflictError(
+          'This WhatsApp Phone Number ID is already linked to another shop.'
+        );
+      }
+    }
+
+    shop.whatsappProvider = connection.provider;
+    shop.whatsappConnectionStatus = connection.status;
+    if (connection.status === 'connected') {
+      shop.whatsappPhoneNumberId = connection.phoneNumberId || null;
+      shop.whatsappBusinessAccountId = connection.businessAccountId || null;
+      if (connection.businessPhoneNumber) {
+        shop.whatsappNumber = normalizePhoneDisplay(connection.businessPhoneNumber);
+      }
+    } else {
+      shop.whatsappPhoneNumberId = null;
+      shop.whatsappBusinessAccountId = null;
+      shop.whatsappConnected = false;
+    }
+
+    if (sb) {
+      const { error } = await sb.from('shops').update(shopToRow(shop)).eq('id', shopId);
+      if (error) throw new Error(`Could not update WhatsApp connection: ${error.message}`);
+    } else {
+      const index = this.state.shops.findIndex((entry) => entry.id === shopId);
+      if (index !== -1) this.state.shops[index] = shop;
+      this.persistLocal();
+    }
+    return shop;
+  }
+
   // ---------- Products ----------
   public async getProductsForShop(shopId: string): Promise<Product[]> {
     const sb = await this.getActiveSupabase();
     if (sb) {
-      const { data } = await sb
+      const { data, error } = await sb
         .from('products')
         .select('*')
         .eq('shop_id', shopId)
         .order('name', { ascending: true });
+      if (error) throw new Error(`Could not load products: ${error.message}`);
       return (data || []).map((r) => rowToProduct(r as Record<string, unknown>));
     }
     return this.state.products
@@ -1554,9 +870,11 @@ class SmartStoreRepository {
       expiryDate?: string | null;
       actorName: string;
       actorRole: StaffRole;
+      channel?: 'dashboard' | 'whatsapp';
     }
   ): Promise<Product> {
     const now = new Date().toISOString();
+    const channel = input.channel || 'dashboard';
     const selling = Math.max(0, Number(input.sellingPrice));
     const cost =
       input.costPrice !== undefined && !Number.isNaN(Number(input.costPrice))
@@ -1594,7 +912,7 @@ class SmartStoreRepository {
       productName: `${product.name} (${product.packSize})`,
       summary: `Added ${product.name} (${product.packSize}) at ₦${product.sellingPrice.toLocaleString('en-NG')}`,
       detail: `Cost ₦${product.costPrice.toLocaleString('en-NG')} · Stock ${product.stockQuantity} ${product.unit}`,
-      channel: 'dashboard',
+      channel,
       createdAt: now,
     };
 
@@ -1880,12 +1198,14 @@ class SmartStoreRepository {
       note?: string;
       actorName: string;
       actorRole: StaffRole;
+      channel?: 'dashboard' | 'whatsapp';
     }
   ): Promise<{ product: Product; purchase: PurchaseRecord } | undefined> {
     const product = await this.getProductInShop(shopId, input.productId);
     if (!product) return undefined;
 
     const now = new Date().toISOString();
+    const channel = input.channel || 'dashboard';
     const qty = Math.max(1, Math.floor(Number(input.quantity)));
     const unitCost = Math.max(0, Number(input.unitCost));
     const prevCost = product.costPrice;
@@ -1952,7 +1272,7 @@ class SmartStoreRepository {
       detail: costIncreased
         ? `Cost increased (₦${prevCost.toLocaleString('en-NG')} → ₦${unitCost.toLocaleString('en-NG')}) · Flagged for selling price review`
         : `Stock now ${product.stockQuantity} ${product.unit}`,
-      channel: 'dashboard',
+      channel,
       createdAt: now,
     };
 
@@ -2214,7 +1534,8 @@ class SmartStoreRepository {
   public async getStaffForShop(shopId: string): Promise<StaffMember[]> {
     const sb = await this.getActiveSupabase();
     if (sb) {
-      const { data } = await sb.from('staff').select('*').eq('shop_id', shopId);
+      const { data, error } = await sb.from('staff').select('*').eq('shop_id', shopId);
+      if (error) throw new Error(`Could not load staff: ${error.message}`);
       return (data || []).map((r) => rowToStaff(r as Record<string, unknown>));
     }
     return this.state.staff.filter((s) => s.shopId === shopId);
@@ -2317,12 +1638,13 @@ class SmartStoreRepository {
   public async getActivitiesForShop(shopId: string): Promise<ActivityLog[]> {
     const sb = await this.getActiveSupabase();
     if (sb) {
-      const { data } = await sb
+      const { data, error } = await sb
         .from('activities')
         .select('*')
         .eq('shop_id', shopId)
         .order('created_at', { ascending: false })
         .limit(200);
+      if (error) throw new Error(`Could not load shop activity: ${error.message}`);
       return (data || []).map((r) => rowToActivity(r as Record<string, unknown>));
     }
     return this.state.activities
@@ -2519,6 +1841,8 @@ class SmartStoreRepository {
           .eq('shop_id', shopId)
           .order('created_at', { ascending: false }),
       ]);
+      const readError = purRes.error || lossRes.error || notifRes.error;
+      if (readError) throw new Error(`Could not load dashboard records: ${readError.message}`);
       purchases = (purRes.data || []).map((r) => rowToPurchase(r as Record<string, unknown>));
       stockLosses = (lossRes.data || []).map((r) => rowToLoss(r as Record<string, unknown>));
       notifications = (notifRes.data || []).map((r) =>
