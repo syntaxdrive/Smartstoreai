@@ -19,6 +19,8 @@ If n8n is processing WhatsApp messages, also configure `N8N_API_TOKEN` on the ap
 
 The service-role key must never be exposed in frontend code. The dashboard uses Supabase Auth for identity and the Supabase database for shop data; email/password credentials are handled by Supabase Auth, not stored in a public app table. The app server validates Supabase access tokens before allowing shop access. Hosted deployments fail closed if Supabase is not configured or its schema cannot be reached; they do not create sellers in temporary local storage.
 
+For a Cloudflare Pages frontend and a separate Cloudflare Worker API, follow [`cloudflare-deployment.md`](./cloudflare-deployment.md).
+
 ## Database setup
 
 Run [`../supabase/schema.sql`](../supabase/schema.sql) in the Supabase SQL editor. The updated script links `shops.owner_user_id` to Supabase Auth, adds WhatsApp Business Account metadata and a unique Phone Number ID mapping, and drops the old `public.app_users` password table. Existing shop rows are preserved; old non-UUID owner IDs become unowned. Existing custom app accounts cannot be migrated because their passwords are not Supabase Auth credentials. This migration assumes there are no real custom accounts to preserve, as currently confirmed.

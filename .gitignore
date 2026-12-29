@@ -9,4 +9,5 @@ coverage/
 !.env.example
 data/
 .vercel/
+.wrangler/
 server.js

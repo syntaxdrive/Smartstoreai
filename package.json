@@ -6,10 +6,16 @@
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build",
+    "cf:dev": "wrangler dev",
+    "cf:deploy:api": "wrangler deploy",
+    "cf:deploy:pages": "wrangler pages deploy dist",
     "start": "node server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
+  },
+  "overrides": {
+    "iconv-lite": "1.1.0"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
@@ -26,14 +32,16 @@
     "vite": "^8.3.0"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261225.1",
+    "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
-    "esbuild": "^0.25.0",
+    "esbuild": "^0.28.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
+    "wrangler": "^4.177.0"
   }
 }

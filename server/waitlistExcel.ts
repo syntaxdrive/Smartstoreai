@@ -1,12 +1,12 @@
 import fs from 'fs';
 import path from 'path';
 import ExcelJS from 'exceljs';
+import { isHostedDeployment } from './runtime.ts';
 import type { WaitlistEntry } from '../src/types.ts';
 
-const DATA_DIR =
-  process.env.VERCEL || process.env.VERCEL_ENV
-    ? '/tmp/smartstore-data'
-    : path.resolve(process.cwd(), 'data');
+const DATA_DIR = isHostedDeployment()
+  ? '/tmp/smartstore-data'
+  : path.resolve(process.cwd(), 'data');
 
 export const WAITLIST_EXCEL_FILE = path.join(DATA_DIR, 'sabi-waitlist.xlsx');
 

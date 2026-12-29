@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { getSupabaseAdmin, isSupabaseConfigured } from './supabaseClient.ts';
 import { syncWaitlistExcelFile } from './waitlistExcel.ts';
+import { isHostedDeployment } from './runtime.ts';
 import type { ChatHistoryTurn } from './ai.ts';
 import type {
   ActivityLog,
@@ -55,10 +56,10 @@ interface DatabaseState {
   whatsappThreads: Record<string, WhatsAppThreadState>;
 }
 
-const DATA_DIR =
-  process.env.VERCEL || process.env.VERCEL_ENV
-    ? '/tmp/smartstore-data'
-    : path.resolve(process.cwd(), 'data');
+const HOSTED_DEPLOYMENT = isHostedDeployment();
+const DATA_DIR = HOSTED_DEPLOYMENT
+  ? '/tmp/smartstore-data'
+  : path.resolve(process.cwd(), 'data');
 const DB_FILE = path.join(DATA_DIR, 'smartstore.db.json');
 
 export function normalizePhoneDisplay(phone: string): string {
@@ -397,8 +398,10 @@ class SmartStoreRepository {
   private supabaseIssue: string | null = null;
 
   constructor() {
-    this.state = this.loadLocal();
-    void syncWaitlistExcelFile(this.state.waitlist);
+    this.state = HOSTED_DEPLOYMENT ? createEmptyState() : this.loadLocal();
+    if (!HOSTED_DEPLOYMENT) {
+      void syncWaitlistExcelFile(this.state.waitlist);
+    }
   }
 
   private loadLocal(): DatabaseState {
@@ -436,6 +439,8 @@ class SmartStoreRepository {
   }
 
   private persistLocal(nextState: DatabaseState = this.state): void {
+    if (HOSTED_DEPLOYMENT) return;
+
     try {
       fs.mkdirSync(DATA_DIR, { recursive: true });
       const tmpFile = `${DB_FILE}.tmp`;
@@ -490,19 +495,14 @@ class SmartStoreRepository {
 
   private async getActiveSupabase(): Promise<SupabaseClient | null> {
     const sb = getSupabaseAdmin();
-    const hosted = Boolean(
-      process.env.VERCEL ||
-      process.env.VERCEL_ENV ||
-      process.env.NODE_ENV === 'production'
-    );
     if (!sb) {
-      if (hosted) {
+      if (HOSTED_DEPLOYMENT) {
         throw new Error('Supabase is required for hosted use. Configure SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.');
       }
       return null;
     }
     const ready = await this.ensureSupabaseReady();
-    if (!ready && hosted) {
+    if (!ready && HOSTED_DEPLOYMENT) {
       throw new Error(this.supabaseIssue || 'Supabase is not ready.');
     }
     return ready ? sb : null;
@@ -515,25 +515,15 @@ class SmartStoreRepository {
   }> {
     const configured = isSupabaseConfigured();
     if (!configured) {
-      const hosted = Boolean(
-        process.env.VERCEL ||
-        process.env.VERCEL_ENV ||
-        process.env.NODE_ENV === 'production'
-      );
       return {
-        mode: hosted ? 'unavailable' : 'local',
+        mode: HOSTED_DEPLOYMENT ? 'unavailable' : 'local',
         configured: false,
-        issue: hosted ? 'Configure Supabase before accepting live shop data.' : null,
+        issue: HOSTED_DEPLOYMENT ? 'Configure Supabase before accepting live shop data.' : null,
       };
     }
     const ready = await this.ensureSupabaseReady();
-    const hosted = Boolean(
-      process.env.VERCEL ||
-      process.env.VERCEL_ENV ||
-      process.env.NODE_ENV === 'production'
-    );
     return {
-      mode: ready ? 'supabase' : hosted ? 'unavailable' : 'local',
+      mode: ready ? 'supabase' : HOSTED_DEPLOYMENT ? 'unavailable' : 'local',
       configured: true,
       issue: this.supabaseIssue,
     };
@@ -2003,7 +1993,9 @@ class SmartStoreRepository {
     } else {
       this.state.waitlist.push(entry);
       this.persistLocal();
-      void syncWaitlistExcelFile(this.state.waitlist);
+      if (!HOSTED_DEPLOYMENT) {
+        void syncWaitlistExcelFile(this.state.waitlist);
+      }
     }
 
     const nextTotal = existingList.length + 1;
