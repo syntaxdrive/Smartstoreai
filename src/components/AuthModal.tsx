@@ -45,6 +45,13 @@ export function AuthModal({
         return;
       }
 
+      const ownerDigits = ownerPhone.replace(/\D/g, '');
+      const whatsappDigits = whatsappNumber.replace(/\D/g, '');
+      if (ownerDigits.length < 8 || ownerDigits.length > 15 || whatsappDigits.length < 8 || whatsappDigits.length > 15) {
+        setErrorMsg('Please enter valid WhatsApp numbers (8–15 digits) for both owner and shop.');
+        return;
+      }
+
       const shopSetup = {
         name: shopName.trim(),
         location: location.trim(),

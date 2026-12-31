@@ -95,6 +95,8 @@ function Impact3DPlaceholder() {
 }
 
 interface LandingPageProps {
+  isAuthenticated?: boolean;
+  onOpenDashboard?: () => void;
   onRegister: () => void;
   onLogin: () => void;
 }
@@ -373,7 +375,12 @@ function SabiWordmark({ light = false }: { light?: boolean }) {
   );
 }
 
-export function LandingPage({ onRegister, onLogin }: LandingPageProps) {
+export function LandingPage({
+  isAuthenticated = false,
+  onOpenDashboard,
+  onRegister,
+  onLogin,
+}: LandingPageProps) {
   const [activeFeatureId, setActiveFeatureId] = useState<FeatureTabId>('lookups');
   const [heroActionPulse, setHeroActionPulse] = useState(0);
   const [featureActionPulse, setFeatureActionPulse] = useState(0);
@@ -521,20 +528,32 @@ export function LandingPage({ onRegister, onLogin }: LandingPageProps) {
           </nav>
 
           <div className="hidden sm:flex items-center gap-2.5 shrink-0">
-            <button
-              type="button"
-              onClick={onLogin}
-              className="px-4 py-2 text-xs font-semibold text-white border border-white/25 hover:border-white/50 hover:bg-white/5 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-lime-brand"
-            >
-              Sign In
-            </button>
-            <button
-              type="button"
-              onClick={onRegister}
-              className="px-4 py-2 text-xs font-semibold text-pine-900 bg-lime-brand hover:bg-lime-hover rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-lime-brand"
-            >
-              Create Account
-            </button>
+            {isAuthenticated ? (
+              <button
+                type="button"
+                onClick={onOpenDashboard || onLogin}
+                className="px-4 py-2 text-xs font-semibold text-pine-900 bg-lime-brand hover:bg-lime-hover rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-lime-brand"
+              >
+                Open Dashboard
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={onLogin}
+                  className="px-4 py-2 text-xs font-semibold text-white border border-white/25 hover:border-white/50 hover:bg-white/5 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-lime-brand"
+                >
+                  Sign In
+                </button>
+                <button
+                  type="button"
+                  onClick={onRegister}
+                  className="px-4 py-2 text-xs font-semibold text-pine-900 bg-lime-brand hover:bg-lime-hover rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-lime-brand"
+                >
+                  Create Account
+                </button>
+              </>
+            )}
           </div>
 
           <button
@@ -580,26 +599,41 @@ export function LandingPage({ onRegister, onLogin }: LandingPageProps) {
               </a>
             </nav>
             <div className="pt-3 border-t border-white/10 flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileNavOpen(false);
-                  onLogin();
-                }}
-                className="flex-1 py-2.5 text-xs font-semibold text-white border border-white/25 rounded-lg cursor-pointer"
-              >
-                Sign In
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileNavOpen(false);
-                  onRegister();
-                }}
-                className="flex-1 py-2.5 text-xs font-semibold text-pine-900 bg-lime-brand rounded-lg cursor-pointer"
-              >
-                Create Account
-              </button>
+              {isAuthenticated ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileNavOpen(false);
+                    (onOpenDashboard || onLogin)();
+                  }}
+                  className="flex-1 py-2.5 text-xs font-semibold text-pine-900 bg-lime-brand rounded-lg cursor-pointer"
+                >
+                  Open Dashboard
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileNavOpen(false);
+                      onLogin();
+                    }}
+                    className="flex-1 py-2.5 text-xs font-semibold text-white border border-white/25 rounded-lg cursor-pointer"
+                  >
+                    Sign In
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileNavOpen(false);
+                      onRegister();
+                    }}
+                    className="flex-1 py-2.5 text-xs font-semibold text-pine-900 bg-lime-brand rounded-lg cursor-pointer"
+                  >
+                    Create Account
+                  </button>
+                </>
+              )}
             </div>
           </div>
         )}
@@ -627,10 +661,10 @@ export function LandingPage({ onRegister, onLogin }: LandingPageProps) {
               <div className="mt-7 flex flex-col items-center gap-3">
                 <button
                   type="button"
-                  onClick={onRegister}
+                  onClick={isAuthenticated ? onOpenDashboard || onLogin : onRegister}
                   className="inline-flex items-center justify-center gap-2 px-6 py-3 text-sm font-semibold text-pine-900 bg-lime-brand hover:bg-lime-hover rounded-lg transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-lime-brand"
                 >
-                  Create your shop account
+                  {isAuthenticated ? 'Open your dashboard' : 'Create your shop account'}
                 </button>
 
                 <p className="text-xs text-white/60 flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1">

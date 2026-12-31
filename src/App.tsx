@@ -178,6 +178,9 @@ export default function App() {
     return promise;
   }, []);
 
+  const currentUserRef = useRef<AuthUser | null>(null);
+  currentUserRef.current = currentUser;
+
   useEffect(() => {
     let resolved = false;
     const finishRestoring = () => {
@@ -194,6 +197,7 @@ export default function App() {
     try {
       const subscription = api.subscribeAuthChanges((event, signedIn) => {
         if (event === 'INITIAL_SESSION') {
+          window.clearTimeout(safetyTimer);
           if (signedIn) {
             void handleAuthenticated({ showFullPageLoader: true })
               .catch((err: unknown) => {
@@ -205,7 +209,12 @@ export default function App() {
           } else {
             finishRestoring();
           }
-        } else if (event === 'SIGNED_IN' && signedIn && !authModalSubmittingRef.current) {
+        } else if (
+          (event === 'SIGNED_IN' || (event === 'TOKEN_REFRESHED' && !currentUserRef.current)) &&
+          signedIn &&
+          !authModalSubmittingRef.current
+        ) {
+          window.clearTimeout(safetyTimer);
           void handleAuthenticated()
             .catch((err: unknown) => {
               setErrorMsg(err instanceof Error ? err.message : 'Could not load your account.');
@@ -214,6 +223,7 @@ export default function App() {
               finishRestoring();
             });
         } else if (event === 'SIGNED_OUT') {
+          window.clearTimeout(safetyTimer);
           authSyncPromiseRef.current = null;
           snapshotCacheRef.current.clear();
           setCurrentUser(null);
@@ -309,6 +319,7 @@ export default function App() {
   }
 
   async function handleShopCreated(shop: Shop) {
+    setShops((prev) => (prev.some((s) => s.id === shop.id) ? prev : [...prev, shop]));
     setViewMode('dashboard');
     setActiveShopId(shop.id);
   }
@@ -363,8 +374,22 @@ export default function App() {
           </div>
         )}
         <LandingPage
-          onRegister={() => setAuthModalMode('register')}
-          onLogin={() => setAuthModalMode('login')}
+          isAuthenticated={Boolean(currentUser)}
+          onOpenDashboard={() => switchViewMode('dashboard')}
+          onRegister={() => {
+            if (currentUser) {
+              switchViewMode('dashboard');
+            } else {
+              setAuthModalMode('register');
+            }
+          }}
+          onLogin={() => {
+            if (currentUser) {
+              switchViewMode('dashboard');
+            } else {
+              setAuthModalMode('login');
+            }
+          }}
         />
         {authModalMode && (
           <AuthModal

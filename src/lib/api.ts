@@ -32,8 +32,22 @@ export interface PendingShopSetup {
   };
 }
 
-async function getActiveAccessToken(): Promise<string | null> {
-  if (inMemoryAuthToken) {
+function isTokenExpiringSoon(token: string, bufferSeconds = 30): boolean {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return false;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const payload = JSON.parse(atob(padded)) as { exp?: unknown };
+    if (typeof payload.exp !== 'number') return false;
+    return payload.exp * 1000 <= Date.now() + bufferSeconds * 1000;
+  } catch {
+    return false;
+  }
+}
+
+async function getActiveAccessToken(forceRefresh = false): Promise<string | null> {
+  if (!forceRefresh && inMemoryAuthToken && !isTokenExpiringSoon(inMemoryAuthToken)) {
     return inMemoryAuthToken;
   }
   if (!isSupabaseAuthClientConfigured()) {
@@ -41,13 +55,23 @@ async function getActiveAccessToken(): Promise<string | null> {
   }
   let timeoutId: number | undefined;
   try {
-    const sessionPromise = getSupabaseAuthClient().auth.getSession();
+    const client = getSupabaseAuthClient();
+    const authPromise = forceRefresh
+      ? client.auth.refreshSession()
+      : client.auth.getSession();
     const timeoutPromise = new Promise<null>((resolve) => {
       timeoutId = window.setTimeout(() => resolve(null), 2500);
     });
-    const result = await Promise.race([sessionPromise, timeoutPromise]);
+    const result = await Promise.race([authPromise, timeoutPromise]);
     if (!result) return null;
-    const token = result.data.session?.access_token || null;
+    let token = result.data.session?.access_token || null;
+    if (!forceRefresh && token && isTokenExpiringSoon(token)) {
+      const refreshed = await Promise.race([
+        client.auth.refreshSession(),
+        new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 2500)),
+      ]);
+      token = refreshed?.data.session?.access_token || token;
+    }
     inMemoryAuthToken = token;
     return token;
   } catch {
@@ -59,11 +83,14 @@ async function getActiveAccessToken(): Promise<string | null> {
   }
 }
 
-async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
+async function executeJsonFetch(
+  url: string,
+  options: RequestInit | undefined,
+  token: string | null
+): Promise<{ res: Response; data: Record<string, unknown> | null }> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
-  const token = await getActiveAccessToken();
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
@@ -94,6 +121,7 @@ async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
       window.clearTimeout(timeoutId);
     }
   }
+
   const text = await res.text();
   let data: Record<string, unknown> | null = null;
   if (text) {
@@ -103,6 +131,22 @@ async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
       data = null;
     }
   }
+  return { res, data };
+}
+
+async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
+  const token = await getActiveAccessToken();
+  let { res, data } = await executeJsonFetch(url, options, token);
+
+  if (res.status === 401 && token) {
+    const refreshedToken = await getActiveAccessToken(true);
+    if (refreshedToken && refreshedToken !== token) {
+      const retry = await executeJsonFetch(url, options, refreshedToken);
+      res = retry.res;
+      data = retry.data;
+    }
+  }
+
   if (!res.ok) {
     const serverMsg =
       data && typeof data.error === 'string'

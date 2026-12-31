@@ -57,23 +57,28 @@ async function getAuthenticatedUser(req: Request): Promise<AuthUser | null> {
 
   const supabase = getSupabaseAdmin();
   if (!supabase) return null;
-  const { data, error } = await supabase.auth.getUser(token);
-  if (error || !data.user) {
-    if (error) {
-      console.warn('Supabase auth.getUser failed:', error.message);
+  try {
+    const { data, error } = await supabase.auth.getUser(token);
+    if (error || !data.user) {
+      if (error) {
+        console.warn('Supabase auth.getUser failed:', error.message);
+      }
+      return null;
     }
+
+    return {
+      id: data.user.id,
+      name:
+        typeof data.user.user_metadata?.name === 'string'
+          ? data.user.user_metadata.name
+          : data.user.email || 'Shop Owner',
+      email: data.user.email || '',
+      createdAt: data.user.created_at,
+    };
+  } catch (err) {
+    console.warn('Supabase auth.getUser threw:', err instanceof Error ? err.message : err);
     return null;
   }
-
-  return {
-    id: data.user.id,
-    name:
-      typeof data.user.user_metadata?.name === 'string'
-        ? data.user.user_metadata.name
-        : data.user.email || 'Shop Owner',
-    email: data.user.email || '',
-    createdAt: data.user.created_at,
-  };
 }
 
 function authorizeN8nRequest(req: Request, res: Response): boolean {
@@ -132,15 +137,15 @@ function isValidExpiryDate(value: string): boolean {
 }
 
 async function authorizeShopAccess(req: Request, res: Response, shopId: string) {
-  const shop = await store.getShopById(shopId);
-  if (!shop) {
-    res.status(404).json({ error: 'Shop not found.' });
-    return null;
-  }
-
   const user = await getAuthenticatedUser(req);
   if (!user) {
     res.status(401).json({ error: 'Sign in required to access this shop.' });
+    return null;
+  }
+
+  const shop = await store.getShopById(shopId);
+  if (!shop) {
+    res.status(404).json({ error: 'Shop not found.' });
     return null;
   }
   if (!shop.ownerUserId || shop.ownerUserId !== user.id) {
