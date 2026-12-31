@@ -25,6 +25,10 @@ export interface HealthStatusResponse {
   databaseConfigured?: boolean;
   databaseIssue?: string | null;
   supabaseAuthConfigured?: boolean;
+  cache?: {
+    backend: 'upstash-redis' | 'redis' | 'memory';
+    configured: boolean;
+  };
   ai: {
     provider: 'groq' | 'gemini';
     textModel: string;

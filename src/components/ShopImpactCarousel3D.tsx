@@ -2,6 +2,12 @@ import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { ArrowLeft, ArrowRight, RefreshCw, CornerUpLeft } from 'lucide-react';
+import {
+  getRecommendedPixelRatio,
+  isSoftwareGlRenderer,
+  observeElementActivity,
+  prefersReducedMotion,
+} from '../lib/webglSupport';
 
 export interface ImpactCardItem {
   id: string;
@@ -71,22 +77,6 @@ const IMPACT_CARDS: ImpactCardItem[] = [
 ];
 
 const _pointer = new THREE.Vector2();
-const _tmpWirePos = new THREE.Vector3();
-
-function detectSoftwareGl(): boolean {
-  if (typeof document === 'undefined') return false;
-  try {
-    const gl = document.createElement('canvas').getContext('webgl2');
-    if (!gl) return true;
-    const ext = gl.getExtension('WEBGL_debug_renderer_info');
-    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
-    const gpu = String(gl.getParameter(param) || '');
-    gl.getExtension('WEBGL_lose_context')?.loseContext();
-    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
-  } catch {
-    return false;
-  }
-}
 
 function roundRectPath(
   ctx: CanvasRenderingContext2D,
@@ -156,7 +146,7 @@ function createVelvetTextures(baseHex: string, stitchHex: string): {
   map: THREE.CanvasTexture;
   bumpMap: THREE.CanvasTexture;
 } {
-  const size = 512;
+  const size = 256;
   const colCanvas = document.createElement('canvas');
   colCanvas.width = size;
   colCanvas.height = size;
@@ -164,17 +154,17 @@ function createVelvetTextures(baseHex: string, stitchHex: string): {
   cCtx.fillStyle = baseHex;
   cCtx.fillRect(0, 0, size, size);
 
-  for (let i = 0; i < 3600; i++) {
+  for (let i = 0; i < 1200; i++) {
     const x = Math.random() * size;
     const y = Math.random() * size;
-    cCtx.fillStyle = Math.random() > 0.5 ? 'rgba(255,255,255,0.03)' : 'rgba(0,0,0,0.035)';
+    cCtx.fillStyle = Math.random() > 0.5 ? 'rgba(255,255,255,0.032)' : 'rgba(0,0,0,0.038)';
     cCtx.fillRect(x, y, 2, 2);
   }
 
   cCtx.strokeStyle = stitchHex;
-  cCtx.lineWidth = 3;
+  cCtx.lineWidth = 2;
   cCtx.globalAlpha = 0.25;
-  for (let step = 128; step < size; step += 128) {
+  for (let step = 64; step < size; step += 64) {
     cCtx.beginPath();
     cCtx.moveTo(step, 0);
     cCtx.lineTo(step, size);
@@ -195,13 +185,13 @@ function createVelvetTextures(baseHex: string, stitchHex: string): {
 
   for (let gx = 0; gx < 4; gx++) {
     for (let gy = 0; gy < 4; gy++) {
-      const cx = gx * 128 + 64;
-      const cy = gy * 128 + 64;
-      const g = bCtx.createRadialGradient(cx, cy, 8, cx, cy, 82);
+      const cx = gx * 64 + 32;
+      const cy = gy * 64 + 32;
+      const g = bCtx.createRadialGradient(cx, cy, 4, cx, cy, 42);
       g.addColorStop(0, '#FFFFFF');
       g.addColorStop(1, '#555555');
       bCtx.fillStyle = g;
-      bCtx.fillRect(gx * 128, gy * 128, 128, 128);
+      bCtx.fillRect(gx * 64, gy * 64, 64, 64);
     }
   }
 
@@ -498,7 +488,8 @@ export function ShopImpactCarousel3D() {
     const mount = mountRef.current;
     if (!mount) return;
 
-    const isSoftwareGl = detectSoftwareGl();
+    const isSoftwareGl = isSoftwareGlRenderer();
+    const reduceMotion = prefersReducedMotion();
 
     let renderer: THREE.WebGLRenderer;
     try {
@@ -515,15 +506,18 @@ export function ShopImpactCarousel3D() {
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     // Calmer, balanced Pixar studio exposure so cards & cream tones never wash out
     renderer.toneMappingExposure = 0.9;
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setPixelRatio(getRecommendedPixelRatio(isSoftwareGl));
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    // Manual shadow updates prevent re-rendering the shadow map 60x/s when idle
+    renderer.shadowMap.autoUpdate = false;
+    renderer.shadowMap.needsUpdate = !isSoftwareGl;
     renderer.domElement.style.display = 'block';
     renderer.domElement.style.width = '100%';
     renderer.domElement.style.height = '100%';
     mount.appendChild(renderer.domElement);
 
-    const maxAniso = renderer.capabilities.getMaxAnisotropy();
+    const maxAniso = Math.min(renderer.capabilities.getMaxAnisotropy(), 4);
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color('#DDE6DC');
@@ -579,20 +573,16 @@ export function ShopImpactCarousel3D() {
       sheenColor: new THREE.Color('#6CC9AC'),
     });
 
-    const cushionLimeMat = new THREE.MeshPhysicalMaterial({
+    const cushionLimeMat = new THREE.MeshStandardMaterial({
       color: 0xc2e67e,
-      roughness: 0.82,
-      metalness: 0.0,
-      sheen: 0.7,
-      sheenRoughness: 0.6,
-    });
-
-    const pillowCoralMat = new THREE.MeshPhysicalMaterial({
-      color: 0xdf9579,
       roughness: 0.84,
       metalness: 0.0,
-      sheen: 0.8,
-      sheenRoughness: 0.6,
+    });
+
+    const pillowCoralMat = new THREE.MeshStandardMaterial({
+      color: 0xdf9579,
+      roughness: 0.86,
+      metalness: 0.0,
     });
 
     const brassMat = new THREE.MeshStandardMaterial({
@@ -648,11 +638,10 @@ export function ShopImpactCarousel3D() {
       sheenRoughness: 0.6,
       sheenColor: new THREE.Color('#57B89B'),
     });
-    const apronMat = new THREE.MeshPhysicalMaterial({
+    const apronMat = new THREE.MeshStandardMaterial({
       color: 0xe6d7be,
-      roughness: 0.84,
-      sheen: 0.5,
-      sheenRoughness: 0.65,
+      roughness: 0.86,
+      metalness: 0.0,
     });
     const pantsMat = new THREE.MeshStandardMaterial({
       color: 0x21313c,
@@ -674,20 +663,24 @@ export function ShopImpactCarousel3D() {
 
     // Studio floor & woven rug
     const floor = new THREE.Mesh(
-      new THREE.CircleGeometry(20, 64),
+      new THREE.CircleGeometry(20, 40),
       new THREE.MeshStandardMaterial({ color: 0xd4dfd3, roughness: 0.94, metalness: 0.0 })
     );
     floor.rotation.x = -Math.PI / 2;
     floor.receiveShadow = true;
+    floor.matrixAutoUpdate = false;
+    floor.updateMatrix();
     scene.add(floor);
 
     const rugTex = createWovenRugTexture();
     const rug = new THREE.Mesh(
-      new THREE.CylinderGeometry(2.85, 2.9, 0.036, 56),
+      new THREE.CylinderGeometry(2.85, 2.9, 0.036, 36),
       new THREE.MeshStandardMaterial({ map: rugTex, roughness: 0.95 })
     );
     rug.position.set(-0.2, 0.018, -0.1);
     rug.receiveShadow = true;
+    rug.matrixAutoUpdate = false;
+    rug.updateMatrix();
     scene.add(rug);
 
     // =========================================================================
@@ -1115,13 +1108,14 @@ export function ShopImpactCarousel3D() {
       bevelEnabled: true,
       bevelThickness: 0.015,
       bevelSize: 0.014,
-      bevelSegments: 3,
+      bevelSegments: 2,
+      curveSegments: 8,
     });
     cardFrameGeo.center();
 
     const faceGeo = new THREE.ShapeGeometry(
       createRoundedShape(cardW - 0.05, cardH - 0.05, 0.1),
-      16
+      10
     );
     const fPos = faceGeo.attributes.position;
     const fUv = new Float32Array(fPos.count * 2);
@@ -1229,6 +1223,19 @@ export function ShopImpactCarousel3D() {
       });
     });
 
+    // Freeze static scenery world matrices once so Three.js skips redundant math every frame
+    const freezeSubtree = (root: THREE.Object3D) => {
+      root.traverse((obj) => {
+        obj.matrixAutoUpdate = false;
+        obj.updateMatrix();
+      });
+    };
+    freezeSubtree(chairGroup);
+    freezeSubtree(plantGroup);
+    freezeSubtree(stoolGroup);
+    wireMesh.matrixAutoUpdate = false;
+    wireMesh.updateMatrix();
+
     // Character & Presentation State Machine
     let activeCardIdx: number | null = null;
     let hoveredIdx: number | null = null;
@@ -1239,6 +1246,14 @@ export function ShopImpactCarousel3D() {
     let charCurrentX = 0.35;
     let charFacingTarget = 0;
     let charFacingCurrent = 0;
+    // Track how many frames need a fresh shadow map pass (avoids 60fps shadow re-renders when idle)
+    let shadowUpdateBudget = isSoftwareGl ? 0 : 2;
+    let lastShadowRefreshAt = 0;
+
+    const requestShadowUpdate = (frames = 45) => {
+      if (isSoftwareGl) return;
+      shadowUpdateBudget = Math.max(shadowUpdateBudget, frames);
+    };
 
     const sendCardToPeg = (rig: CardRig) => {
       rig.posTarget.set(rig.pegPos.x, rig.pegPos.y - 0.16 - cardH / 2, rig.pegPos.z);
@@ -1250,11 +1265,11 @@ export function ShopImpactCarousel3D() {
 
     const pickCard = (idx: number) => {
       if (activeCardIdx === idx && actionPhase === 'presenting') {
-        // Clicking the already-presented card flips it to show the other side!
         const rig = cardRigs[idx];
         rig.sideFace = rig.sideFace === 'before' ? 'after' : 'before';
         rig.flipTarget = rig.sideFace === 'after' ? Math.PI : 0;
         setShowingFace(rig.sideFace);
+        requestShadowUpdate(50);
         return;
       }
 
@@ -1269,11 +1284,11 @@ export function ShopImpactCarousel3D() {
       setSelectedIndex(idx);
       setShowingFace('before');
 
-      // Retailer first steps under the card & reaches up to unclip it
       actionPhase = 'reaching';
       phaseTimer = 0.48;
       charTargetX = THREE.MathUtils.clamp(rig.pegPos.x, -2.5, 2.5);
       charFacingTarget = (rig.pegPos.x - charTargetX) * 0.15;
+      requestShadowUpdate(90);
     };
 
     const flipActive = () => {
@@ -1285,6 +1300,7 @@ export function ShopImpactCarousel3D() {
       rig.sideFace = rig.sideFace === 'before' ? 'after' : 'before';
       rig.flipTarget = rig.sideFace === 'after' ? Math.PI : 0;
       setShowingFace(rig.sideFace);
+      requestShadowUpdate(50);
     };
 
     const hangBack = () => {
@@ -1297,6 +1313,7 @@ export function ShopImpactCarousel3D() {
       charFacingTarget = 0;
       setSelectedIndex(null);
       setShowingFace('before');
+      requestShadowUpdate(80);
     };
 
     apiRef.current = {
@@ -1319,8 +1336,12 @@ export function ShopImpactCarousel3D() {
     const raycaster = new THREE.Raycaster();
     raycaster.layers.set(1);
 
+    let cachedRect: DOMRect | null = null;
+    let lastRaycastTime = 0;
+
     const getHitIndex = (clientX: number, clientY: number): number | null => {
-      const rect = renderer.domElement.getBoundingClientRect();
+      const rect = cachedRect || renderer.domElement.getBoundingClientRect();
+      cachedRect = rect;
       if (!rect.width || !rect.height) return null;
       _pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
       _pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
@@ -1332,44 +1353,38 @@ export function ShopImpactCarousel3D() {
       return null;
     };
 
+    const handlePointerEnter = () => {
+      cachedRect = renderer.domElement.getBoundingClientRect();
+    };
+
     const handlePointerMove = (e: PointerEvent) => {
+      const now = performance.now();
+      if (now - lastRaycastTime < 32) return; // throttle raycasting to ~30Hz
+      lastRaycastTime = now;
       const idx = getHitIndex(e.clientX, e.clientY);
-      hoveredIdx = idx;
-      renderer.domElement.style.cursor = idx !== null ? 'pointer' : 'default';
+      if (idx !== hoveredIdx) {
+        hoveredIdx = idx;
+        renderer.domElement.style.cursor = idx !== null ? 'pointer' : 'default';
+      }
     };
 
     const handlePointerLeave = () => {
+      cachedRect = null;
       hoveredIdx = null;
+      renderer.domElement.style.cursor = 'default';
     };
 
     const handleClick = (e: MouseEvent) => {
+      cachedRect = renderer.domElement.getBoundingClientRect();
       const idx = getHitIndex(e.clientX, e.clientY);
       if (idx !== null) {
         pickCard(idx);
       }
     };
 
-    renderer.domElement.addEventListener('pointermove', handlePointerMove, { passive: true });
-    renderer.domElement.addEventListener('pointerleave', handlePointerLeave);
-    renderer.domElement.addEventListener('click', handleClick);
-
-    const resizeObserver = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        const w = Math.max(Math.round(entry.contentRect.width), 1);
-        const h = Math.max(Math.round(entry.contentRect.height), 1);
-        camera.aspect = w / h;
-        camera.position.z = w < 640 ? 14.0 : 11.1;
-        camera.updateProjectionMatrix();
-        renderer.setSize(w, h, false);
-        renderer.render(scene, camera);
-      }
-    });
-    resizeObserver.observe(mount);
-
-    if (!isSoftwareGl) {
-      renderer.compile(scene, camera);
-    }
-
+    let isActive = true;
+    let contextLost = false;
+    let loopRunning = false;
     let frameId = 0;
     let disposed = false;
     const clock = new THREE.Clock();
@@ -1383,8 +1398,9 @@ export function ShopImpactCarousel3D() {
       const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
       gl.flush();
       const poll = () => {
-        if (disposed) {
+        if (disposed || !isActive || contextLost) {
           if (sync) gl.deleteSync(sync);
+          loopRunning = false;
           return;
         }
         const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
@@ -1398,42 +1414,91 @@ export function ShopImpactCarousel3D() {
       frameId = window.setTimeout(poll, 6);
     };
 
-    const tick = () => {
-      if (disposed) return;
-      const dt = Math.min(clock.getDelta(), 0.05);
-      const t = clock.elapsedTime;
+    const ensureLoop = () => {
+      if (disposed || !isActive || contextLost || loopRunning) return;
+      loopRunning = true;
+      clock.getDelta();
+      frameId = requestAnimationFrame(tick);
+    };
 
-      // Advance reaching -> presenting choreography
+    const handleContextLost = (e: Event) => {
+      e.preventDefault();
+      contextLost = true;
+      loopRunning = false;
+      cancelAnimationFrame(frameId);
+      clearTimeout(frameId);
+    };
+
+    const handleContextRestored = () => {
+      contextLost = false;
+      requestShadowUpdate(2);
+      ensureLoop();
+    };
+
+    renderer.domElement.addEventListener('pointerenter', handlePointerEnter, { passive: true });
+    renderer.domElement.addEventListener('pointermove', handlePointerMove, { passive: true });
+    renderer.domElement.addEventListener('pointerleave', handlePointerLeave);
+    renderer.domElement.addEventListener('click', handleClick);
+    renderer.domElement.addEventListener('webglcontextlost', handleContextLost);
+    renderer.domElement.addEventListener('webglcontextrestored', handleContextRestored);
+
+    const resizeObserver = new ResizeObserver((entries) => {
+      cachedRect = null;
+      for (const entry of entries) {
+        const w = Math.max(Math.round(entry.contentRect.width), 1);
+        const h = Math.max(Math.round(entry.contentRect.height), 1);
+        camera.aspect = w / h;
+        camera.position.z = w < 640 ? 14.0 : 11.1;
+        camera.updateProjectionMatrix();
+        renderer.setSize(w, h, false);
+        requestShadowUpdate(1);
+        if (!loopRunning && isActive && !contextLost) {
+          ensureLoop();
+        }
+      }
+    });
+    resizeObserver.observe(mount);
+
+    if (!isSoftwareGl) {
+      renderer.compile(scene, camera);
+    }
+
+    const tick = () => {
+      if (disposed || !isActive || contextLost) {
+        loopRunning = false;
+        return;
+      }
+
+      const dt = Math.min(clock.getDelta(), 0.05);
+      const t = reduceMotion ? 0 : clock.elapsedTime;
+
       if (actionPhase === 'reaching' && activeCardIdx !== null) {
         phaseTimer -= dt;
         const rig = cardRigs[activeCardIdx];
-        // Slight lift right at the peg before bringing it down
         rig.posTarget.set(rig.pegPos.x, rig.pegPos.y - 0.14 - cardH / 2, rig.pegPos.z + 0.35);
         if (phaseTimer <= 0) {
           actionPhase = 'presenting';
           charTargetX = -0.46;
           charFacingTarget = 0.24;
+          requestShadowUpdate(70);
         }
       }
 
       if (actionPhase === 'presenting' && activeCardIdx !== null) {
         const rig = cardRigs[activeCardIdx];
-        // Character stands beside the card and holds it out clearly toward the viewer
         rig.posTarget.set(0.86, 1.66, 2.25);
         rig.rotXTarget = -0.04;
         rig.scaleTarget = 1.38;
       }
 
-      // Smooth character motion & breathing
       charCurrentX = THREE.MathUtils.damp(charCurrentX, charTargetX, 5.0, dt);
       charFacingCurrent = THREE.MathUtils.damp(charFacingCurrent, charFacingTarget, 6.0, dt);
       charRoot.position.x = charCurrentX;
       bodyGroup.rotation.y = charFacingCurrent;
-      bodyGroup.position.y = Math.sin(t * 2.1) * 0.025;
+      bodyGroup.position.y = reduceMotion ? 0 : Math.sin(t * 2.1) * 0.025;
 
-      // Subtle playful head tilt & blinking
       const blinkWave = Math.sin(t * 0.85 + 0.4);
-      const isBlinking = blinkWave > 0.985;
+      const isBlinking = !reduceMotion && blinkWave > 0.985;
       for (const eg of eyeGroups) {
         eg.scale.y = THREE.MathUtils.damp(eg.scale.y, isBlinking ? 0.12 : 1.0, 22.0, dt);
       }
@@ -1443,29 +1508,25 @@ export function ShopImpactCarousel3D() {
         6.0,
         dt
       );
-      headGroup.rotation.z = Math.sin(t * 1.4) * 0.03;
+      headGroup.rotation.z = reduceMotion ? 0 : Math.sin(t * 1.4) * 0.03;
 
-      // Expressive arm poses based on state!
       let targetLeftArmX = -0.15;
       let targetLeftArmZ = -0.18;
-      let targetRightArmX = -0.15 + Math.sin(t * 1.6) * 0.08;
+      let targetRightArmX = -0.15 + (reduceMotion ? 0 : Math.sin(t * 1.6) * 0.08);
       let targetRightArmZ = 0.2;
 
       if (actionPhase === 'reaching') {
-        // Reach right arm cheerfully straight up to unclip card from peg
         targetRightArmX = -2.35;
         targetRightArmZ = 0.16;
         targetLeftArmX = -0.35;
         targetLeftArmZ = -0.24;
       } else if (actionPhase === 'presenting') {
-        // Gesture warmly toward the unclipped card held beside the shopkeeper
         targetLeftArmX = -0.68;
         targetLeftArmZ = -0.18;
         targetRightArmX = -1.18;
         targetRightArmZ = 0.44;
       } else {
-        // Friendly subtle wave/idle welcome
-        targetRightArmZ = 0.26 + Math.sin(t * 1.8) * 0.1;
+        targetRightArmZ = 0.26 + (reduceMotion ? 0 : Math.sin(t * 1.8) * 0.1);
       }
 
       leftArm.rotation.x = THREE.MathUtils.damp(leftArm.rotation.x, targetLeftArmX, 7.0, dt);
@@ -1473,7 +1534,6 @@ export function ShopImpactCarousel3D() {
       rightArm.rotation.x = THREE.MathUtils.damp(rightArm.rotation.x, targetRightArmX, 7.0, dt);
       rightArm.rotation.z = THREE.MathUtils.damp(rightArm.rotation.z, targetRightArmZ, 7.0, dt);
 
-      // Update every hanging / presented card gently
       for (let i = 0; i < cardRigs.length; i++) {
         const rig = cardRigs[i];
         const isHovered = hoveredIdx === i && activeCardIdx !== i;
@@ -1481,7 +1541,6 @@ export function ShopImpactCarousel3D() {
 
         rig.hoverAmount = THREE.MathUtils.damp(rig.hoverAmount, isHovered ? 1 : 0, 8.0, dt);
 
-        // Peg glows softly lime only when hovered
         rig.pegBaseMat.emissive.setHex(isHovered ? 0x6ea828 : 0x000000);
         rig.pegBaseMat.emissiveIntensity = rig.hoverAmount * 0.45;
         rig.pegMesh.rotation.z = rig.hoverAmount * 0.12;
@@ -1496,19 +1555,28 @@ export function ShopImpactCarousel3D() {
 
         rig.cardRoot.position.copy(rig.posCurrent);
         if (!isPresented) {
-          // Gentle calm breeze sway when hanging (never flies away!)
           rig.cardRoot.position.y += rig.hoverAmount * 0.08;
-          rig.cardRoot.rotation.z = Math.sin(t * 1.1 + rig.swingPhase) * 0.025;
+          rig.cardRoot.rotation.z = reduceMotion ? 0 : Math.sin(t * 1.1 + rig.swingPhase) * 0.025;
         } else {
-          rig.cardRoot.rotation.z = Math.sin(t * 1.4) * 0.012;
+          rig.cardRoot.rotation.z = reduceMotion ? 0 : Math.sin(t * 1.4) * 0.012;
         }
         rig.cardRoot.rotation.x = rig.rotXCurrent;
         rig.cardRoot.rotation.y = rig.flipCurrent;
         rig.cardRoot.scale.setScalar(rig.scaleCurrent);
       }
 
-      // Update unused wire helper safely (zero alloc)
-      getWirePoint(0.5, _tmpWirePos);
+      // Smart shadow updates: full refresh during active motion, relaxed otherwise
+      if (!isSoftwareGl) {
+        const now = performance.now();
+        if (shadowUpdateBudget > 0) {
+          renderer.shadowMap.needsUpdate = true;
+          shadowUpdateBudget -= 1;
+          lastShadowRefreshAt = now;
+        } else if (!reduceMotion && now - lastShadowRefreshAt > 120) {
+          renderer.shadowMap.needsUpdate = true;
+          lastShadowRefreshAt = now;
+        }
+      }
 
       renderer.render(scene, camera);
 
@@ -1519,28 +1587,54 @@ export function ShopImpactCarousel3D() {
       }
     };
 
-    tick();
+    const stopObserving = observeElementActivity(
+      mount,
+      (active) => {
+        isActive = active;
+        if (active) {
+          ensureLoop();
+        } else {
+          loopRunning = false;
+          cancelAnimationFrame(frameId);
+          clearTimeout(frameId);
+        }
+      },
+      { rootMargin: '180px 0px' }
+    );
+
+    // Paint first frame cleanly and begin loop when in viewport
+    renderer.render(scene, camera);
+    ensureLoop();
 
     return () => {
       disposed = true;
+      loopRunning = false;
+      stopObserving();
       apiRef.current = null;
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       resizeObserver.disconnect();
+      renderer.domElement.removeEventListener('pointerenter', handlePointerEnter);
       renderer.domElement.removeEventListener('pointermove', handlePointerMove);
       renderer.domElement.removeEventListener('pointerleave', handlePointerLeave);
       renderer.domElement.removeEventListener('click', handleClick);
+      renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
+      renderer.domElement.removeEventListener('webglcontextrestored', handleContextRestored);
 
+      const geos = new Set<THREE.BufferGeometry>();
+      const mats = new Set<THREE.Material>();
       scene.traverse((obj) => {
         if (obj instanceof THREE.Mesh) {
-          obj.geometry.dispose();
+          geos.add(obj.geometry);
           if (Array.isArray(obj.material)) {
-            obj.material.forEach((m) => m.dispose());
+            obj.material.forEach((m) => mats.add(m));
           } else {
-            obj.material.dispose();
+            mats.add(obj.material);
           }
         }
       });
+      geos.forEach((g) => g.dispose());
+      mats.forEach((m) => m.dispose());
       disposables.forEach((t) => t.dispose());
       envTexture.dispose();
       renderer.dispose();

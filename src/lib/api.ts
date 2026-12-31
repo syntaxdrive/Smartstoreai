@@ -39,13 +39,23 @@ async function getActiveAccessToken(): Promise<string | null> {
   if (!isSupabaseAuthClientConfigured()) {
     return null;
   }
+  let timeoutId: number | undefined;
   try {
-    const { data } = await getSupabaseAuthClient().auth.getSession();
-    const token = data.session?.access_token || null;
+    const sessionPromise = getSupabaseAuthClient().auth.getSession();
+    const timeoutPromise = new Promise<null>((resolve) => {
+      timeoutId = window.setTimeout(() => resolve(null), 2500);
+    });
+    const result = await Promise.race([sessionPromise, timeoutPromise]);
+    if (!result) return null;
+    const token = result.data.session?.access_token || null;
     inMemoryAuthToken = token;
     return token;
   } catch {
     return null;
+  } finally {
+    if (timeoutId !== undefined) {
+      window.clearTimeout(timeoutId);
+    }
   }
 }
 
@@ -61,10 +71,29 @@ async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
     Object.assign(headers, options.headers as Record<string, string>);
   }
 
-  const res = await fetch(url, {
-    ...options,
-    headers,
-  });
+  const controller = new AbortController();
+  const timeoutId =
+    typeof window !== 'undefined'
+      ? window.setTimeout(() => controller.abort(), 12_000)
+      : undefined;
+
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...options,
+      headers,
+      signal: options?.signal ?? controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('Request timed out. Please try again.');
+    }
+    throw err;
+  } finally {
+    if (timeoutId !== undefined) {
+      window.clearTimeout(timeoutId);
+    }
+  }
   const text = await res.text();
   let data: Record<string, unknown> | null = null;
   if (text) {
@@ -89,10 +118,21 @@ async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
 
 export const api = {
   subscribeAuthChanges(callback: (event: string, signedIn: boolean) => void) {
-    return getSupabaseAuthClient().auth.onAuthStateChange((event, session) => {
+    let active = true;
+    const { data } = getSupabaseAuthClient().auth.onAuthStateChange((event, session) => {
       inMemoryAuthToken = session?.access_token || null;
-      callback(event, Boolean(session));
-    }).data.subscription;
+      const signedIn = Boolean(session);
+      // Defer outside Supabase's internal auth lock to prevent getSession()/fetch deadlocks.
+      window.setTimeout(() => {
+        if (active) callback(event, signedIn);
+      }, 0);
+    });
+    return {
+      unsubscribe() {
+        active = false;
+        data.subscription.unsubscribe();
+      },
+    };
   },
 
   async register(payload: {

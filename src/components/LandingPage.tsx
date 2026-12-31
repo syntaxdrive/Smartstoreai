@@ -1,4 +1,4 @@
-import { type FormEvent, useRef, useState } from 'react';
+import { type FormEvent, type ReactNode, Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   ArrowUpRight,
@@ -17,8 +17,82 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../lib/api';
-import { PhoneMockup3D, type PhoneScreenConfig } from './PhoneMockup3D';
-import { ShopImpactCarousel3D } from './ShopImpactCarousel3D';
+import type { PhoneScreenConfig } from './PhoneMockup3D';
+import { SabiSpinner } from './SabiSpinner';
+
+const PhoneMockup3D = lazy(() =>
+  import('./PhoneMockup3D').then((m) => ({ default: m.PhoneMockup3D }))
+);
+const ShopImpactCarousel3D = lazy(() =>
+  import('./ShopImpactCarousel3D').then((m) => ({ default: m.ShopImpactCarousel3D }))
+);
+
+function DeferredMount({
+  children,
+  fallback,
+  rootMargin = '360px 0px',
+  className = '',
+}: {
+  children: ReactNode;
+  fallback: ReactNode;
+  rootMargin?: string;
+  className?: string;
+}) {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const [shouldMount, setShouldMount] = useState(
+    () => typeof IntersectionObserver === 'undefined'
+  );
+
+  useEffect(() => {
+    if (shouldMount) return;
+    const el = hostRef.current;
+    if (!el) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          setShouldMount(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin, threshold: 0.01 }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [shouldMount, rootMargin]);
+
+  return (
+    <div ref={hostRef} className={className}>
+      {shouldMount ? children : fallback}
+    </div>
+  );
+}
+
+function Phone3DPlaceholder({ dark = false }: { dark?: boolean }) {
+  return (
+    <div
+      aria-hidden="true"
+      className={`w-full h-full flex items-center justify-center rounded-3xl border ${
+        dark
+          ? 'bg-pine-800/70 border-white/10'
+          : 'bg-white/60 border-pine-900/10'
+      }`}
+    >
+      <SabiSpinner size="md" tone={dark ? 'white' : 'pine'} label="Loading 3D preview" />
+    </div>
+  );
+}
+
+function Impact3DPlaceholder() {
+  return (
+    <div
+      aria-hidden="true"
+      className="w-full h-[420px] sm:h-[480px] lg:h-[540px] rounded-3xl border border-pine-900/12 bg-[#DDE6DC] flex items-center justify-center"
+    >
+      <SabiSpinner size="md" tone="pine" label="Loading interactive 3D scene" />
+    </div>
+  );
+}
 
 interface LandingPageProps {
   onRegister: () => void;
@@ -613,14 +687,16 @@ export function LandingPage({ onRegister, onLogin }: LandingPageProps) {
               {/* Center Interactive 3D Three.js Smartphone */}
               <div className="relative z-20 flex flex-col items-center gap-3 shrink-0">
                 <div className="w-[290px] sm:w-[340px] h-[470px] sm:h-[530px] overflow-visible">
-                  <PhoneMockup3D
-                    screen={HERO_PHONE_SCREEN}
-                    initialYaw={-0.1}
-                    initialPitch={0.015}
-                    tiltStrength={0.26}
-                    floating
-                    actionPulse={heroActionPulse}
-                  />
+                  <Suspense fallback={<Phone3DPlaceholder dark />}>
+                    <PhoneMockup3D
+                      screen={HERO_PHONE_SCREEN}
+                      initialYaw={-0.1}
+                      initialPitch={0.015}
+                      tiltStrength={0.26}
+                      floating
+                      actionPulse={heroActionPulse}
+                    />
+                  </Suspense>
                 </div>
                 <button
                   type="button"
@@ -779,18 +855,23 @@ export function LandingPage({ onRegister, onLogin }: LandingPageProps) {
                     </span>
                   </div>
 
-                  {/* Unobstructed Interactive 3D Smartphone */}
-                  <div className="w-full h-[350px] sm:h-[385px]">
-                    <PhoneMockup3D
-                      screen={activeFeature.phoneScreen}
-                      initialYaw={0.12}
-                      initialPitch={0.015}
-                      tiltStrength={0.28}
-                      floating
-                      actionPulse={featureActionPulse}
-                      onPhoneClick={() => triggerFeatureAction()}
-                    />
-                  </div>
+                  {/* Unobstructed Interactive 3D Smartphone (deferred until scrolled near) */}
+                  <DeferredMount
+                    className="w-full h-[350px] sm:h-[385px]"
+                    fallback={<Phone3DPlaceholder />}
+                  >
+                    <Suspense fallback={<Phone3DPlaceholder />}>
+                      <PhoneMockup3D
+                        screen={activeFeature.phoneScreen}
+                        initialYaw={0.12}
+                        initialPitch={0.015}
+                        tiltStrength={0.28}
+                        floating
+                        actionPulse={featureActionPulse}
+                        onPhoneClick={() => triggerFeatureAction()}
+                      />
+                    </Suspense>
+                  </DeferredMount>
 
                   {/* Bottom Interactive Trigger Bar (solid opaque surface — no backdrop-filter over WebGL) */}
                   <div className="bg-white rounded-xl p-3 border border-pine-900/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -900,7 +981,11 @@ export function LandingPage({ onRegister, onLogin }: LandingPageProps) {
               </p>
             </div>
 
-            <ShopImpactCarousel3D />
+            <DeferredMount fallback={<Impact3DPlaceholder />} rootMargin="380px 0px">
+              <Suspense fallback={<Impact3DPlaceholder />}>
+                <ShopImpactCarousel3D />
+              </Suspense>
+            </DeferredMount>
           </div>
         </section>
 
@@ -1328,8 +1413,17 @@ export function LandingPage({ onRegister, onLogin }: LandingPageProps) {
                         disabled={submitting}
                         className="inline-flex items-center justify-center gap-2 px-6 py-3 text-sm font-semibold text-pine-900 bg-lime-brand hover:bg-lime-hover disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pine-900"
                       >
-                        {submitting ? 'Sending message...' : 'Send Message'}
-                        <ArrowRight className="w-4 h-4" />
+                        {submitting ? (
+                          <>
+                            <SabiSpinner size="sm" tone="pine" label="Sending message" />
+                            Sending message...
+                          </>
+                        ) : (
+                          <>
+                            Send Message
+                            <ArrowRight className="w-4 h-4" />
+                          </>
+                        )}
                       </button>
                       <p className="text-xs text-slate-500">
                         We only use your details to respond to your enquiry.

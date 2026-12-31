@@ -8,6 +8,15 @@ import {
 } from './store.ts';
 import { getSupabaseAdmin, isSupabaseConfigured } from './supabaseClient.ts';
 import {
+  cacheGetJson,
+  cacheSetJson,
+  getCacheStatus,
+  invalidateShopCache,
+  invalidateUserShopsCache,
+  shopDashboardCacheKey,
+  userShopsCacheKey,
+} from './cache.ts';
+import {
   downloadMetaMediaAsBase64,
   getMetaWhatsAppReadiness,
   parseMetaWebhookPayload,
@@ -167,6 +176,7 @@ export function createApiApp() {
       databaseConfigured: db.configured,
       databaseIssue: db.issue,
       supabaseAuthConfigured: isSupabaseConfigured(),
+      cache: getCacheStatus(),
       ai,
       whatsapp: {
         ...twilio,
@@ -414,7 +424,16 @@ export function createApiApp() {
       res.status(401).json({ error: 'Sign in required.' });
       return;
     }
+    const cacheKey = userShopsCacheKey(user.id);
+    const cached = await cacheGetJson<Shop[]>(cacheKey);
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
+      res.json({ shops: cached });
+      return;
+    }
     const shops = await store.getAccessibleShops(user.id);
+    await cacheSetJson(cacheKey, shops, 45);
+    res.setHeader('X-Cache', 'MISS');
     res.json({ shops });
   });
 
@@ -457,6 +476,7 @@ export function createApiApp() {
       ownerPhone: String(ownerPhone),
       planId: 'starter',
     });
+    await invalidateUserShopsCache(user.id);
     res.status(201).json({ shop });
   });
 
@@ -465,11 +485,21 @@ export function createApiApp() {
     const shop = await authorizeShopAccess(req, res, req.params.shopId);
     if (!shop) return;
 
+    const cacheKey = shopDashboardCacheKey(shop.id);
+    const cached = await cacheGetJson<Record<string, unknown>>(cacheKey);
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
+      res.json(cached);
+      return;
+    }
+
     const snapshot = await store.getDashboardSnapshot(shop.id, shop.ownerUserId || undefined);
     if (!snapshot) {
       res.status(404).json({ error: 'Shop not found.' });
       return;
     }
+    await cacheSetJson(cacheKey, snapshot, 45);
+    res.setHeader('X-Cache', 'MISS');
     res.json(snapshot);
   });
 
@@ -513,6 +543,7 @@ export function createApiApp() {
       res.status(404).json({ error: 'Shop not found.' });
       return;
     }
+    await invalidateShopCache(shop.id, shop.ownerUserId);
     res.json({ shop: updated });
   });
 
@@ -559,6 +590,7 @@ export function createApiApp() {
       actorName: String(actorName || 'Shop Owner'),
       actorRole: (actorRole as StaffRole) || 'owner',
     });
+    await invalidateShopCache(shop.id);
     res.status(201).json({ product });
   });
 
@@ -577,6 +609,7 @@ export function createApiApp() {
       String(actorName || 'Shop Owner'),
       (actorRole as StaffRole) || 'owner'
     );
+    await invalidateShopCache(shop.id);
     res.status(201).json({ importedCount: imported.length, products: imported });
   });
 
@@ -623,6 +656,7 @@ export function createApiApp() {
       res.status(404).json({ error: 'Product not found in this shop.' });
       return;
     }
+    await invalidateShopCache(shop.id);
     res.json({ product: updated });
   });
 
@@ -635,6 +669,7 @@ export function createApiApp() {
       res.status(404).json({ error: 'Product not found in this shop.' });
       return;
     }
+    await invalidateShopCache(shop.id);
     res.json({ ok: true });
   });
 
@@ -653,6 +688,7 @@ export function createApiApp() {
       res.status(404).json({ error: 'Product not found in this shop.' });
       return;
     }
+    await invalidateShopCache(shop.id);
     res.json({ product: updated });
   });
 
@@ -680,6 +716,7 @@ export function createApiApp() {
       res.status(404).json({ error: 'Product not found in this shop.' });
       return;
     }
+    await invalidateShopCache(shop.id);
     res.status(201).json(result);
   });
 
@@ -704,6 +741,7 @@ export function createApiApp() {
       res.status(404).json({ error: 'Product not found in this shop.' });
       return;
     }
+    await invalidateShopCache(shop.id);
     res.status(201).json(result);
   });
 
@@ -722,6 +760,7 @@ export function createApiApp() {
       String(actorName || 'Shop Owner'),
       (actorRole as StaffRole) || 'owner'
     );
+    await invalidateShopCache(shop.id);
     res.json(summary);
   });
 
@@ -730,6 +769,7 @@ export function createApiApp() {
     if (!shop) return;
 
     await store.markNotificationsRead(shop.id);
+    await invalidateShopCache(shop.id);
     res.json({ ok: true });
   });
 
@@ -748,6 +788,7 @@ export function createApiApp() {
       role: role as StaffRole,
       actorName: String(actorName || 'Shop Owner'),
     });
+    await invalidateShopCache(shop.id);
     res.status(201).json({ member });
   });
 
@@ -767,6 +808,7 @@ export function createApiApp() {
       res.status(404).json({ error: 'Staff member not found in this shop.' });
       return;
     }
+    await invalidateShopCache(shop.id);
     res.json({ member: updated });
   });
 
@@ -846,6 +888,7 @@ export function createApiApp() {
         res.status(404).json({ error: 'Shop not found.' });
         return;
       }
+      await invalidateShopCache(shop.id, shop.ownerUserId);
       res.json({
         ok: true,
         shop: {
@@ -1085,6 +1128,7 @@ export function createApiApp() {
       return;
     }
 
+    await invalidateShopCache(shop.id);
     res.json({
       ok: true,
       product: {
@@ -1424,6 +1468,7 @@ export function createApiApp() {
     }
 
     await store.markMessageProcessed(dedupeMessageId);
+    await invalidateShopCache(shop.id);
     res.json({
       ok: true,
       duplicate: false,

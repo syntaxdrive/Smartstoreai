@@ -15,6 +15,10 @@ interface InventoryViewProps {
   stockLosses: StockLossRecord[];
   actorName: string;
   actorRole: StaffRole;
+  onStockUpdated?: (product: Product, loss?: StockLossRecord) => void;
+  onStockCountsApplied?: (
+    counts: Array<{ productId: string; countedQuantity: number }>
+  ) => void;
   onRefresh: () => Promise<void>;
 }
 
@@ -51,10 +55,13 @@ export function InventoryView({
   stockLosses,
   actorName,
   actorRole,
+  onStockUpdated,
+  onStockCountsApplied,
   onRefresh,
 }: InventoryViewProps) {
   const [filter, setFilter] = useState<'all' | 'low' | 'expiring' | 'losses' | 'count'>('all');
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState('');
 
   // Stock loss / reasoned adjustment modal
   const [lossModalProduct, setLossModalProduct] = useState<Product | null>(null);
@@ -87,22 +94,36 @@ export function InventoryView({
   async function adjustStock(product: Product, delta: number, reason: StockAdjustmentReason) {
     const nextQty = Math.max(0, product.stockQuantity + delta);
     if (nextQty === product.stockQuantity) return;
+
+    setActionError('');
     setBusyId(product.id);
+    // Instant optimistic update so stock changes display immediately with zero reload
+    const optimisticProduct: Product = { ...product, stockQuantity: nextQty };
+    onStockUpdated?.(optimisticProduct);
+
     try {
-      await api.recordStockLoss(shopId, {
+      const result = await api.recordStockLoss(shopId, {
         productId: product.id,
         quantityDelta: delta,
         reason,
         actorName,
         actorRole,
       });
-      await onRefresh();
+      onStockUpdated?.(result.product, result.loss);
+      void onRefresh();
+    } catch (err) {
+      // Roll back cleanly if the server rejects the adjustment
+      onStockUpdated?.(product);
+      setActionError(
+        err instanceof Error ? err.message : 'Could not update stock right now.'
+      );
     } finally {
       setBusyId(null);
     }
   }
 
   function openLossModal(product: Product, defaultReason: StockAdjustmentReason = 'damaged') {
+    setActionError('');
     setLossModalProduct(product);
     setLossQty('1');
     setLossReason(defaultReason);
@@ -112,20 +133,34 @@ export function InventoryView({
   async function handleSaveLossOrAdjustment(e: React.FormEvent) {
     e.preventDefault();
     if (!lossModalProduct) return;
+    const targetProduct = lossModalProduct;
     const qty = Math.max(1, Math.floor(Number(lossQty) || 1));
     const signedDelta = lossReason === 'restock' ? qty : -qty;
+    const optimisticProduct: Product = {
+      ...targetProduct,
+      stockQuantity: Math.max(0, targetProduct.stockQuantity + signedDelta),
+    };
+
+    setActionError('');
     setSubmitting(true);
     try {
-      await api.recordStockLoss(shopId, {
-        productId: lossModalProduct.id,
+      onStockUpdated?.(optimisticProduct);
+      const result = await api.recordStockLoss(shopId, {
+        productId: targetProduct.id,
         quantityDelta: signedDelta,
         reason: lossReason,
         note: lossNote,
         actorName,
         actorRole,
       });
+      onStockUpdated?.(result.product, result.loss);
       setLossModalProduct(null);
-      await onRefresh();
+      void onRefresh();
+    } catch (err) {
+      onStockUpdated?.(targetProduct);
+      setActionError(
+        err instanceof Error ? err.message : 'Could not save stock adjustment right now.'
+      );
     } finally {
       setSubmitting(false);
     }
@@ -156,12 +191,18 @@ export function InventoryView({
   }, [products, countedMap]);
 
   async function handleCommitStockCount() {
+    setActionError('');
     setSubmitting(true);
+    const previousCounts = products.map((p) => ({
+      productId: p.id,
+      countedQuantity: p.stockQuantity,
+    }));
     try {
       const payload = countVariances.map((v) => ({
         productId: v.product.id,
         countedQuantity: v.counted,
       }));
+      onStockCountsApplied?.(payload);
       const res = await api.submitStockCount(shopId, {
         counts: payload,
         actorName,
@@ -172,7 +213,12 @@ export function InventoryView({
         totalVarianceUnits: res.totalVarianceUnits,
         totalShrinkageValue: res.totalShrinkageValue,
       });
-      await onRefresh();
+      void onRefresh();
+    } catch (err) {
+      onStockCountsApplied?.(previousCounts);
+      setActionError(
+        err instanceof Error ? err.message : 'Could not save physical stock count.'
+      );
     } finally {
       setSubmitting(false);
     }
@@ -185,6 +231,23 @@ export function InventoryView({
 
   return (
     <div className="space-y-6">
+      {actionError && (
+        <div
+          role="alert"
+          className="bg-red-50 border border-red-200 text-red-800 rounded-lg px-4 py-2.5 text-xs flex items-center justify-between gap-3"
+        >
+          <span>{actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError('')}
+            aria-label="Dismiss error"
+            className="text-red-700 hover:text-red-950 p-0.5 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Top Filter & Stock Count Trigger */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit">

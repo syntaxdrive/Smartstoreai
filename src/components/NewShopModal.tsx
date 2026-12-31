@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { X } from 'lucide-react';
 import type { Shop } from '../types';
 import { api } from '../lib/api';
+import { SabiSpinner } from './SabiSpinner';
 
 interface NewShopModalProps {
   onClose: () => void;
@@ -155,8 +156,9 @@ export function NewShopModal({ onClose, onCreated }: NewShopModalProps) {
             <button
               type="submit"
               disabled={submitting}
-              className="px-4 py-2 text-xs font-semibold text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+              className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-pine-900 rounded-lg hover:bg-pine-800 disabled:opacity-60 cursor-pointer whitespace-nowrap"
             >
+              {submitting && <SabiSpinner size="sm" tone="white" label="Creating shop" />}
               {submitting ? 'Creating...' : 'Create Shop'}
             </button>
           </div>

@@ -16,7 +16,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import type { AuthUser, DashboardSnapshot, Shop } from './types';
+import type { AuthUser, DashboardSnapshot, Product, Shop, StockLossRecord } from './types';
 import { api } from './lib/api';
 import { OverviewView } from './components/OverviewView';
 import { ProductsView } from './components/ProductsView';
@@ -29,6 +29,7 @@ import { WhatsAppSimulator } from './components/WhatsAppSimulator';
 import { NewShopModal } from './components/NewShopModal';
 import { AuthModal } from './components/AuthModal';
 import { LandingPage } from './components/LandingPage';
+import { SabiLoaderScreen, SabiSpinner } from './components/SabiSpinner';
 
 type NavTab =
   | 'dashboard'
@@ -77,18 +78,34 @@ export default function App() {
   const [externalPrompt, setExternalPrompt] = useState<{ id: number; text: string } | null>(null);
   const authModalSubmittingRef = useRef(false);
   const authSyncPromiseRef = useRef<Promise<void> | null>(null);
+  const snapshotCacheRef = useRef<Map<string, DashboardSnapshot>>(new Map());
 
-  const loadSnapshot = useCallback(async (shopId: string) => {
-    setLoading(true);
+  const loadSnapshot = useCallback(async (shopId: string, options?: { background?: boolean }) => {
+    const isBackground = options?.background === true;
+    if (!isBackground) {
+      const cached = snapshotCacheRef.current.get(shopId);
+      if (cached) {
+        setSnapshot(cached);
+        setShops(getTenantChoices(cached.allShops));
+        setLoading(false);
+      } else {
+        setLoading(true);
+      }
+    }
     try {
       const data = await api.getDashboard(shopId);
+      snapshotCacheRef.current.set(shopId, data);
       setSnapshot(data);
       setShops(getTenantChoices(data.allShops));
       setErrorMsg('');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to load shop data.');
+      if (!isBackground) {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to load shop data.');
+      }
     } finally {
-      setLoading(false);
+      if (!isBackground) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -162,43 +179,128 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let resolved = false;
+    const finishRestoring = () => {
+      resolved = true;
+      setAuthRestoring(false);
+    };
+
+    const safetyTimer = window.setTimeout(() => {
+      if (!resolved) {
+        finishRestoring();
+      }
+    }, 4500);
+
     try {
       const subscription = api.subscribeAuthChanges((event, signedIn) => {
         if (event === 'INITIAL_SESSION') {
           if (signedIn) {
-            void handleAuthenticated({ showFullPageLoader: true }).catch((err: unknown) => {
-              setErrorMsg(err instanceof Error ? err.message : 'Could not restore your account.');
-            });
+            void handleAuthenticated({ showFullPageLoader: true })
+              .catch((err: unknown) => {
+                setErrorMsg(err instanceof Error ? err.message : 'Could not restore your account.');
+              })
+              .finally(() => {
+                finishRestoring();
+              });
           } else {
-            setAuthRestoring(false);
+            finishRestoring();
           }
         } else if (event === 'SIGNED_IN' && signedIn && !authModalSubmittingRef.current) {
-          void handleAuthenticated().catch((err: unknown) => {
-            setErrorMsg(err instanceof Error ? err.message : 'Could not load your account.');
-          });
+          void handleAuthenticated()
+            .catch((err: unknown) => {
+              setErrorMsg(err instanceof Error ? err.message : 'Could not load your account.');
+            })
+            .finally(() => {
+              finishRestoring();
+            });
         } else if (event === 'SIGNED_OUT') {
           authSyncPromiseRef.current = null;
+          snapshotCacheRef.current.clear();
           setCurrentUser(null);
           setShops([]);
           setSnapshot(null);
           setActiveShopId(null);
           setViewMode('landing');
-          setAuthRestoring(false);
+          finishRestoring();
         }
       });
-      return () => subscription.unsubscribe();
+      return () => {
+        window.clearTimeout(safetyTimer);
+        subscription.unsubscribe();
+      };
     } catch (err) {
+      window.clearTimeout(safetyTimer);
       setErrorMsg(
         err instanceof Error ? err.message : 'Supabase Auth could not be initialized.'
       );
-      setAuthRestoring(false);
+      finishRestoring();
       return;
     }
   }, [handleAuthenticated]);
 
   const handleRefresh = useCallback(async () => {
-    if (activeShopId) await loadSnapshot(activeShopId);
+    if (activeShopId) await loadSnapshot(activeShopId, { background: true });
   }, [activeShopId, loadSnapshot]);
+
+  const applyStockUpdate = useCallback(
+    (product: Product, loss?: StockLossRecord) => {
+      setSnapshot((prev) => {
+        if (!prev || prev.shop.id !== product.shopId) return prev;
+        const products = prev.products.map((p) => (p.id === product.id ? product : p));
+        const stockLosses = loss
+          ? [loss, ...prev.stockLosses.filter((l) => l.id !== loss.id)]
+          : prev.stockLosses;
+        const next: DashboardSnapshot = {
+          ...prev,
+          products,
+          stockLosses,
+          stats: {
+            ...prev.stats,
+            lowStockCount: products.filter((p) => p.stockQuantity <= p.reorderLevel).length,
+            outOfStockCount: products.filter((p) => p.stockQuantity === 0).length,
+            inventoryValue: products.reduce(
+              (sum, p) => sum + p.stockQuantity * p.costPrice,
+              0
+            ),
+            totalLossValue: stockLosses.reduce((sum, l) => sum + l.estimatedLossValue, 0),
+          },
+        };
+        snapshotCacheRef.current.set(prev.shop.id, next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const applyStockCounts = useCallback(
+    (updates: Array<{ productId: string; countedQuantity: number }>) => {
+      const countMap = new Map(updates.map((u) => [u.productId, u.countedQuantity]));
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        const products = prev.products.map((p) =>
+          countMap.has(p.id)
+            ? { ...p, stockQuantity: countMap.get(p.id)! }
+            : p
+        );
+        const next: DashboardSnapshot = {
+          ...prev,
+          products,
+          stats: {
+            ...prev.stats,
+            lowStockCount: products.filter((p) => p.stockQuantity <= p.reorderLevel).length,
+            outOfStockCount: products.filter((p) => p.stockQuantity === 0).length,
+            inventoryValue: products.reduce(
+              (sum, p) => sum + p.stockQuantity * p.costPrice,
+              0
+            ),
+          },
+        };
+        snapshotCacheRef.current.set(prev.shop.id, next);
+        return next;
+      });
+    },
+    []
+  );
 
   function handleQuickPrompt(prompt: string) {
     setExternalPrompt({ id: Date.now(), text: prompt });
@@ -238,11 +340,7 @@ export default function App() {
   }
 
   if (authRestoring) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 text-sm text-slate-500">
-        Loading your account…
-      </div>
-    );
+    return <SabiLoaderScreen message="Loading your account…" />;
   }
 
   if (viewMode === 'landing') {
@@ -595,13 +693,9 @@ export default function App() {
             )}
 
             {loading ? (
-              <div className="space-y-4">
-                <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
-                  {[1, 2, 3, 4].map((n) => (
-                    <div key={n} className="h-24 bg-white border border-slate-200 rounded-xl animate-pulse" />
-                  ))}
-                </div>
-                <div className="h-64 bg-white border border-slate-200 rounded-xl animate-pulse" />
+              <div className="rounded-xl border border-slate-200 bg-white px-6 py-14 flex flex-col items-center justify-center gap-3 text-center">
+                <SabiSpinner size="lg" tone="pine" label="Loading shop data" />
+                <p className="text-sm text-slate-600">Loading your shop data…</p>
               </div>
             ) : !snapshot ? (
               activeShopId ? (
@@ -673,6 +767,8 @@ export default function App() {
                     stockLosses={snapshot.stockLosses}
                     actorName={actorName}
                     actorRole={actorRole}
+                    onStockUpdated={applyStockUpdate}
+                    onStockCountsApplied={applyStockCounts}
                     onRefresh={handleRefresh}
                   />
                 )}

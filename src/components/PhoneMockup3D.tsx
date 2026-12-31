@@ -1,6 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import {
+  getRecommendedPixelRatio,
+  isSoftwareGlRenderer,
+  observeElementActivity,
+  prefersReducedMotion,
+} from '../lib/webglSupport';
 
 export interface PhoneScreenRow {
   label: string;
@@ -35,21 +41,6 @@ interface PhoneMockup3DProps {
   floating?: boolean;
   actionPulse?: number;
   onPhoneClick?: () => void;
-}
-
-function detectSoftwareGl(): boolean {
-  if (typeof document === 'undefined') return false;
-  try {
-    const gl = document.createElement('canvas').getContext('webgl2');
-    if (!gl) return true;
-    const ext = gl.getExtension('WEBGL_debug_renderer_info');
-    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
-    const gpu = String(gl.getParameter(param) || '');
-    gl.getExtension('WEBGL_lose_context')?.loseContext();
-    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
-  } catch {
-    return false;
-  }
 }
 
 function roundRectPath(
@@ -105,10 +96,9 @@ function wrapText(
   return curY;
 }
 
-function drawPhoneScreenCanvas(
+function drawBasePhoneScreen(
   canvas: HTMLCanvasElement,
-  config: PhoneScreenConfig,
-  toastProgress = 0
+  config: PhoneScreenConfig
 ) {
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
@@ -312,24 +302,6 @@ function drawPhoneScreenCanvas(
     bodyY += rowH;
   }
 
-  // Interactive sliding notification toast when an action is triggered on the phone
-  if (toastProgress > 0.02 && config.toastMessage) {
-    const ty = THREE.MathUtils.lerp(-96, 86, Math.min(1, toastProgress));
-    ctx.save();
-    roundRectPath(ctx, 42, ty, W - 84, 72, 20);
-    ctx.fillStyle = '#C6F474';
-    ctx.fill();
-    ctx.strokeStyle = '#0B2D27';
-    ctx.lineWidth = 2.5;
-    ctx.stroke();
-
-    ctx.fillStyle = '#07211D';
-    ctx.font = '700 20px "DM Sans", system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText(config.toastMessage, W / 2, ty + 43);
-    ctx.restore();
-  }
-
   // Bottom bar
   ctx.fillStyle = '#EDF2EE';
   ctx.fillRect(0, H - 96, W, 96);
@@ -350,6 +322,45 @@ function drawPhoneScreenCanvas(
   ctx.fill();
 
   ctx.restore();
+}
+
+/**
+ * Fast per-frame composite: blits the cached base screen bitmap and draws only
+ * the sliding toast pill when an action is animating.
+ */
+function composePhoneScreen(
+  targetCanvas: HTMLCanvasElement,
+  baseCanvas: HTMLCanvasElement,
+  config: PhoneScreenConfig,
+  toastProgress = 0
+) {
+  const ctx = targetCanvas.getContext('2d');
+  if (!ctx) return;
+
+  const W = targetCanvas.width;
+  const H = targetCanvas.height;
+  ctx.clearRect(0, 0, W, H);
+  ctx.drawImage(baseCanvas, 0, 0);
+
+  if (toastProgress > 0.02 && config.toastMessage) {
+    const ty = THREE.MathUtils.lerp(-96, 86, Math.min(1, toastProgress));
+    ctx.save();
+    roundRectPath(ctx, 0, 0, W, H, 68);
+    ctx.clip();
+
+    roundRectPath(ctx, 42, ty, W - 84, 72, 20);
+    ctx.fillStyle = '#C6F474';
+    ctx.fill();
+    ctx.strokeStyle = '#0B2D27';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    ctx.fillStyle = '#07211D';
+    ctx.font = '700 20px "DM Sans", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(config.toastMessage, W / 2, ty + 43);
+    ctx.restore();
+  }
 }
 
 function createRoundedRectShape(width: number, height: number, radius: number): THREE.Shape {
@@ -404,7 +415,8 @@ export function PhoneMockup3D({
     const mount = containerRef.current;
     if (!mount) return;
 
-    const isSoftwareGl = detectSoftwareGl();
+    const isSoftwareGl = isSoftwareGlRenderer();
+    const reduceMotion = prefersReducedMotion();
 
     let renderer: THREE.WebGLRenderer;
     try {
@@ -421,9 +433,9 @@ export function PhoneMockup3D({
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 0.98;
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
-    renderer.shadowMap.enabled = !isSoftwareGl;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.setPixelRatio(getRecommendedPixelRatio(isSoftwareGl));
+    // No shadow casters or receivers inside the phone mockup scene
+    renderer.shadowMap.enabled = false;
     renderer.domElement.style.display = 'block';
     renderer.domElement.style.width = '100%';
     renderer.domElement.style.height = '100%';
@@ -474,8 +486,8 @@ export function PhoneMockup3D({
       bevelEnabled: true,
       bevelThickness: 0.032,
       bevelSize: 0.028,
-      bevelSegments: 5,
-      curveSegments: 16,
+      bevelSegments: 3,
+      curveSegments: 12,
     });
     chassisGeo.center();
 
@@ -483,16 +495,18 @@ export function PhoneMockup3D({
       color: 0x34423e,
       metalness: 0.9,
       roughness: 0.24,
-      clearcoat: 0.3,
+      clearcoat: 0.28,
       clearcoatRoughness: 0.28,
     });
     const chassisMesh = new THREE.Mesh(chassisGeo, titaniumMat);
+    chassisMesh.matrixAutoUpdate = false;
+    chassisMesh.updateMatrix();
     phoneGroup.add(chassisMesh);
 
     // 2. Slim Dark Bezel
     const bezelGeo = new THREE.ShapeGeometry(
       createRoundedRectShape(bodyW - 0.06, bodyH - 0.06, bodyR - 0.03),
-      18
+      12
     );
     const bezelMat = new THREE.MeshStandardMaterial({
       color: 0x070c0b,
@@ -501,22 +515,29 @@ export function PhoneMockup3D({
     });
     const bezelMesh = new THREE.Mesh(bezelGeo, bezelMat);
     bezelMesh.position.z = bodyDepth / 2 + 0.033;
+    bezelMesh.matrixAutoUpdate = false;
+    bezelMesh.updateMatrix();
     phoneGroup.add(bezelMesh);
 
-    // 3. True-Contrast Unlit sRGB App Screen (zero glare or blown-out whites!)
+    // 3. True-Contrast Unlit sRGB App Screen with cached base bitmap
+    const baseScreenCanvas = document.createElement('canvas');
+    baseScreenCanvas.width = 600;
+    baseScreenCanvas.height = 1260;
+    drawBasePhoneScreen(baseScreenCanvas, screenRef.current);
+
     const screenCanvas = document.createElement('canvas');
     screenCanvas.width = 600;
     screenCanvas.height = 1260;
-    drawPhoneScreenCanvas(screenCanvas, screenRef.current, 0);
+    composePhoneScreen(screenCanvas, baseScreenCanvas, screenRef.current, 0);
 
     const screenTexture = new THREE.CanvasTexture(screenCanvas);
     screenTexture.colorSpace = THREE.SRGBColorSpace;
-    screenTexture.anisotropy = renderer.capabilities.getMaxAnisotropy();
+    screenTexture.anisotropy = Math.min(renderer.capabilities.getMaxAnisotropy(), 4);
 
     const screenW = bodyW - 0.13;
     const screenH = bodyH - 0.13;
     const screenShape = createRoundedRectShape(screenW, screenH, bodyR - 0.06);
-    const screenGeo = new THREE.ShapeGeometry(screenShape, 18);
+    const screenGeo = new THREE.ShapeGeometry(screenShape, 12);
 
     const pos = screenGeo.attributes.position;
     const uvAttr = new Float32Array(pos.count * 2);
@@ -532,28 +553,14 @@ export function PhoneMockup3D({
     });
     const screenMesh = new THREE.Mesh(screenGeo, screenMat);
     screenMesh.position.z = bodyDepth / 2 + 0.036;
+    screenMesh.matrixAutoUpdate = false;
+    screenMesh.updateMatrix();
     phoneGroup.add(screenMesh);
 
-    // 4. Very subtle optical edge reflection sheen (keeps text razor crisp)
-    const glassGeo = new THREE.ShapeGeometry(screenShape, 18);
-    const glassMat = new THREE.MeshPhysicalMaterial({
-      color: 0xffffff,
-      transparent: true,
-      opacity: 0.03,
-      roughness: 0.06,
-      metalness: 0.05,
-      clearcoat: 0.85,
-      clearcoatRoughness: 0.08,
-      depthWrite: false,
-    });
-    const glassMesh = new THREE.Mesh(glassGeo, glassMat);
-    glassMesh.position.z = bodyDepth / 2 + 0.04;
-    phoneGroup.add(glassMesh);
-
-    // 5. Rear Back Plate & Triple Camera Island
+    // 4. Rear Back Plate & Triple Camera Island
     const backPlateGeo = new THREE.ShapeGeometry(
       createRoundedRectShape(bodyW - 0.08, bodyH - 0.08, bodyR - 0.04),
-      16
+      12
     );
     const backPlateMat = new THREE.MeshStandardMaterial({
       color: 0x0e312a,
@@ -563,6 +570,8 @@ export function PhoneMockup3D({
     const backPlateMesh = new THREE.Mesh(backPlateGeo, backPlateMat);
     backPlateMesh.rotation.y = Math.PI;
     backPlateMesh.position.z = -(bodyDepth / 2 + 0.033);
+    backPlateMesh.matrixAutoUpdate = false;
+    backPlateMesh.updateMatrix();
     phoneGroup.add(backPlateMesh);
 
     const camBumpGeo = new THREE.ExtrudeGeometry(createRoundedRectShape(0.76, 0.78, 0.15), {
@@ -570,15 +579,18 @@ export function PhoneMockup3D({
       bevelEnabled: true,
       bevelSize: 0.015,
       bevelThickness: 0.015,
-      bevelSegments: 3,
+      bevelSegments: 2,
+      curveSegments: 8,
     });
     camBumpGeo.center();
     const camBumpMesh = new THREE.Mesh(camBumpGeo, titaniumMat);
     camBumpMesh.position.set(0.45, 1.4, -(bodyDepth / 2 + 0.05));
+    camBumpMesh.matrixAutoUpdate = false;
+    camBumpMesh.updateMatrix();
     phoneGroup.add(camBumpMesh);
 
-    const lensRingGeo = new THREE.TorusGeometry(0.11, 0.022, 12, 24);
-    const lensGlassGeo = new THREE.CylinderGeometry(0.095, 0.095, 0.02, 20);
+    const lensRingGeo = new THREE.TorusGeometry(0.11, 0.022, 8, 18);
+    const lensGlassGeo = new THREE.CylinderGeometry(0.095, 0.095, 0.02, 16);
     const lensGlassMat = new THREE.MeshStandardMaterial({
       color: 0x091614,
       metalness: 0.9,
@@ -592,31 +604,34 @@ export function PhoneMockup3D({
     for (const [lx, ly] of lensOffsets) {
       const ring = new THREE.Mesh(lensRingGeo, titaniumMat);
       ring.position.set(0.45 + lx, 1.4 + ly, -(bodyDepth / 2 + 0.085));
+      ring.matrixAutoUpdate = false;
+      ring.updateMatrix();
       phoneGroup.add(ring);
 
       const glass = new THREE.Mesh(lensGlassGeo, lensGlassMat);
       glass.rotation.x = Math.PI / 2;
       glass.position.set(0.45 + lx, 1.4 + ly, -(bodyDepth / 2 + 0.082));
+      glass.matrixAutoUpdate = false;
+      glass.updateMatrix();
       phoneGroup.add(glass);
     }
 
-    // 6. Hardware Side Buttons
-    const btnGeo = new THREE.BoxGeometry(0.032, 0.44, 0.055);
-    const powerBtn = new THREE.Mesh(btnGeo, titaniumMat);
-    powerBtn.position.set(bodyW / 2 + 0.035, 0.52, 0);
-    phoneGroup.add(powerBtn);
-
-    const volUpBtn = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.34, 0.055), titaniumMat);
-    volUpBtn.position.set(-(bodyW / 2 + 0.035), 0.72, 0);
-    phoneGroup.add(volUpBtn);
-
-    const volDownBtn = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.34, 0.055), titaniumMat);
-    volDownBtn.position.set(-(bodyW / 2 + 0.035), 0.3, 0);
-    phoneGroup.add(volDownBtn);
-
-    const actionBtn = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.18, 0.055), titaniumMat);
-    actionBtn.position.set(-(bodyW / 2 + 0.035), 1.08, 0);
-    phoneGroup.add(actionBtn);
+    // 5. Hardware Side Buttons
+    const btnPositions: Array<[number, number, number]> = [
+      [bodyW / 2 + 0.035, 0.52, 0.44],
+      [-(bodyW / 2 + 0.035), 0.72, 0.34],
+      [-(bodyW / 2 + 0.035), 0.3, 0.34],
+      [-(bodyW / 2 + 0.035), 1.08, 0.18],
+    ];
+    const sideBtnGeo = new THREE.BoxGeometry(0.032, 1, 0.055);
+    for (const [bx, by, bh] of btnPositions) {
+      const btn = new THREE.Mesh(sideBtnGeo, titaniumMat);
+      btn.position.set(bx, by, 0);
+      btn.scale.y = bh;
+      btn.matrixAutoUpdate = false;
+      btn.updateMatrix();
+      phoneGroup.add(btn);
+    }
 
     phoneGroup.rotation.y = initialYaw;
     phoneGroup.rotation.x = initialPitch;
@@ -628,63 +643,18 @@ export function PhoneMockup3D({
     let toastTimer = 0;
     let lastDrawnToast = -1;
     let popKick = 0;
-
-    triggerActionRef.current = () => {
-      toastTimer = 2.6;
-      popKick = 0.24;
-    };
-
-    canvasDrawRef.current = () => {
-      const progress = toastTimer > 0.4 ? Math.min(1, (2.6 - toastTimer) * 4.5) : Math.max(0, toastTimer * 2.5);
-      drawPhoneScreenCanvas(screenCanvas, screenRef.current, progress);
-      screenTexture.needsUpdate = true;
-      lastDrawnToast = progress;
-      renderer.render(scene, camera);
-    };
+    let isActive = true;
+    let contextLost = false;
+    let loopRunning = false;
+    let frameId = 0;
+    let disposed = false;
+    let cachedRect: DOMRect | null = null;
+    const clock = new THREE.Clock();
 
     let targetYaw = initialYaw;
     let targetPitch = initialPitch;
     let currentYaw = initialYaw;
     let currentPitch = initialPitch;
-
-    const handlePointerMove = (e: PointerEvent) => {
-      const rect = mount.getBoundingClientRect();
-      if (!rect.width || !rect.height) return;
-      const nx = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-      const ny = ((e.clientY - rect.top) / rect.height) * 2 - 1;
-      targetYaw = initialYaw + nx * tiltStrength;
-      targetPitch = initialPitch + ny * (tiltStrength * 0.6);
-    };
-
-    const handlePointerLeave = () => {
-      targetYaw = initialYaw;
-      targetPitch = initialPitch;
-    };
-
-    const handleClick = () => {
-      triggerActionRef.current?.();
-      onPhoneClickRef.current?.();
-    };
-
-    mount.addEventListener('pointermove', handlePointerMove, { passive: true });
-    mount.addEventListener('pointerleave', handlePointerLeave);
-    mount.addEventListener('click', handleClick);
-
-    const resizeObserver = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        const w = Math.max(Math.round(entry.contentRect.width), 1);
-        const h = Math.max(Math.round(entry.contentRect.height), 1);
-        camera.aspect = w / h;
-        camera.updateProjectionMatrix();
-        renderer.setSize(w, h, false);
-        renderer.render(scene, camera);
-      }
-    });
-    resizeObserver.observe(mount);
-
-    let frameId = 0;
-    let disposed = false;
-    const clock = new THREE.Clock();
 
     const afterDraw = (cb: () => void) => {
       const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -695,8 +665,9 @@ export function PhoneMockup3D({
       const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
       gl.flush();
       const poll = () => {
-        if (disposed) {
+        if (disposed || !isActive || contextLost) {
           if (sync) gl.deleteSync(sync);
+          loopRunning = false;
           return;
         }
         const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
@@ -710,8 +681,124 @@ export function PhoneMockup3D({
       frameId = window.setTimeout(poll, 6);
     };
 
+    const scheduleSingleRender = () => {
+      if (disposed || contextLost || loopRunning) return;
+      loopRunning = true;
+      frameId = requestAnimationFrame(() => {
+        loopRunning = false;
+        if (disposed || contextLost) return;
+        renderer.render(scene, camera);
+      });
+    };
+
+    const ensureLoop = () => {
+      if (disposed || !isActive || contextLost || loopRunning) return;
+      if (reduceMotion && toastTimer <= 0 && Math.abs(popKick) < 0.002) {
+        scheduleSingleRender();
+        return;
+      }
+      loopRunning = true;
+      clock.getDelta(); // reset delta so resuming after pause never jumps
+      frameId = requestAnimationFrame(tick);
+    };
+
+    triggerActionRef.current = () => {
+      toastTimer = 2.6;
+      popKick = 0.24;
+      ensureLoop();
+    };
+
+    canvasDrawRef.current = () => {
+      const progress =
+        toastTimer > 0.35
+          ? Math.min(1, (2.6 - toastTimer) * 5.0)
+          : Math.max(0, toastTimer / 0.35);
+      drawBasePhoneScreen(baseScreenCanvas, screenRef.current);
+      composePhoneScreen(screenCanvas, baseScreenCanvas, screenRef.current, progress);
+      screenTexture.needsUpdate = true;
+      lastDrawnToast = progress;
+      if (!loopRunning && isActive && !contextLost) {
+        scheduleSingleRender();
+      }
+    };
+
+    const handlePointerEnter = () => {
+      cachedRect = mount.getBoundingClientRect();
+    };
+
+    const handlePointerMove = (e: PointerEvent) => {
+      const rect = cachedRect || mount.getBoundingClientRect();
+      cachedRect = rect;
+      if (!rect.width || !rect.height) return;
+      const nx = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      const ny = ((e.clientY - rect.top) / rect.height) * 2 - 1;
+      targetYaw = initialYaw + nx * tiltStrength;
+      targetPitch = initialPitch + ny * (tiltStrength * 0.6);
+      if (reduceMotion) {
+        phoneGroup.rotation.y = targetYaw;
+        phoneGroup.rotation.x = targetPitch;
+        scheduleSingleRender();
+      }
+    };
+
+    const handlePointerLeave = () => {
+      cachedRect = null;
+      targetYaw = initialYaw;
+      targetPitch = initialPitch;
+      if (reduceMotion) {
+        phoneGroup.rotation.y = initialYaw;
+        phoneGroup.rotation.x = initialPitch;
+        scheduleSingleRender();
+      }
+    };
+
+    const handleClick = () => {
+      triggerActionRef.current?.();
+      onPhoneClickRef.current?.();
+    };
+
+    const handleContextLost = (e: Event) => {
+      e.preventDefault();
+      contextLost = true;
+      loopRunning = false;
+      cancelAnimationFrame(frameId);
+      clearTimeout(frameId);
+    };
+
+    const handleContextRestored = () => {
+      contextLost = false;
+      screenTexture.needsUpdate = true;
+      ensureLoop();
+    };
+
+    mount.addEventListener('pointerenter', handlePointerEnter, { passive: true });
+    mount.addEventListener('pointermove', handlePointerMove, { passive: true });
+    mount.addEventListener('pointerleave', handlePointerLeave);
+    mount.addEventListener('click', handleClick);
+    renderer.domElement.addEventListener('webglcontextlost', handleContextLost);
+    renderer.domElement.addEventListener('webglcontextrestored', handleContextRestored);
+
+    const resizeObserver = new ResizeObserver((entries) => {
+      cachedRect = null;
+      for (const entry of entries) {
+        const w = Math.max(Math.round(entry.contentRect.width), 1);
+        const h = Math.max(Math.round(entry.contentRect.height), 1);
+        camera.aspect = w / h;
+        camera.updateProjectionMatrix();
+        renderer.setSize(w, h, false);
+        if (!loopRunning && isActive && !contextLost) {
+          scheduleSingleRender();
+        }
+      }
+    });
+    resizeObserver.observe(mount);
+
     const tick = () => {
-      if (disposed) return;
+      if (disposed || !isActive || contextLost) {
+        loopRunning = false;
+        return;
+      }
+
       const dt = Math.min(clock.getDelta(), 0.05);
       const elapsed = clock.elapsedTime;
 
@@ -721,8 +808,8 @@ export function PhoneMockup3D({
           toastTimer > 0.35
             ? Math.min(1, (2.6 - toastTimer) * 5.0)
             : Math.max(0, toastTimer / 0.35);
-        if (Math.abs(progress - lastDrawnToast) > 0.02 || toastTimer === 0) {
-          drawPhoneScreenCanvas(screenCanvas, screenRef.current, progress);
+        if (Math.abs(progress - lastDrawnToast) > 0.025 || toastTimer === 0) {
+          composePhoneScreen(screenCanvas, baseScreenCanvas, screenRef.current, progress);
           screenTexture.needsUpdate = true;
           lastDrawnToast = progress;
         }
@@ -730,10 +817,15 @@ export function PhoneMockup3D({
 
       popKick = THREE.MathUtils.damp(popKick, 0, 8.0, dt);
 
-      const gentleYaw = floating ? Math.sin(elapsed * 0.65) * 0.045 : 0;
-      const gentleBob = floating ? Math.sin(elapsed * 1.1) * 0.045 : 0;
+      const gentleYaw = floating && !reduceMotion ? Math.sin(elapsed * 0.65) * 0.045 : 0;
+      const gentleBob = floating && !reduceMotion ? Math.sin(elapsed * 1.1) * 0.045 : 0;
 
-      currentYaw = THREE.MathUtils.damp(currentYaw, targetYaw + gentleYaw + popKick * 0.85, 5.5, dt);
+      currentYaw = THREE.MathUtils.damp(
+        currentYaw,
+        targetYaw + gentleYaw + popKick * 0.85,
+        5.5,
+        dt
+      );
       currentPitch = THREE.MathUtils.damp(currentPitch, targetPitch - popKick * 0.12, 5.5, dt);
 
       phoneGroup.rotation.y = currentYaw;
@@ -742,6 +834,11 @@ export function PhoneMockup3D({
 
       renderer.render(scene, camera);
 
+      if (reduceMotion && toastTimer <= 0 && Math.abs(popKick) < 0.002) {
+        loopRunning = false;
+        return;
+      }
+
       if (isSoftwareGl) {
         afterDraw(tick);
       } else {
@@ -749,29 +846,55 @@ export function PhoneMockup3D({
       }
     };
 
-    tick();
+    const stopObserving = observeElementActivity(
+      mount,
+      (active) => {
+        isActive = active;
+        if (active) {
+          ensureLoop();
+        } else {
+          loopRunning = false;
+          cancelAnimationFrame(frameId);
+          clearTimeout(frameId);
+        }
+      },
+      { rootMargin: '160px 0px' }
+    );
+
+    // Paint initial frame smoothly
+    renderer.render(scene, camera);
+    ensureLoop();
 
     return () => {
       disposed = true;
+      loopRunning = false;
+      stopObserving();
       canvasDrawRef.current = null;
       triggerActionRef.current = null;
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       resizeObserver.disconnect();
+      mount.removeEventListener('pointerenter', handlePointerEnter);
       mount.removeEventListener('pointermove', handlePointerMove);
       mount.removeEventListener('pointerleave', handlePointerLeave);
       mount.removeEventListener('click', handleClick);
+      renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
+      renderer.domElement.removeEventListener('webglcontextrestored', handleContextRestored);
 
+      const geos = new Set<THREE.BufferGeometry>();
+      const mats = new Set<THREE.Material>();
       scene.traverse((obj) => {
         if (obj instanceof THREE.Mesh) {
-          obj.geometry.dispose();
+          geos.add(obj.geometry);
           if (Array.isArray(obj.material)) {
-            obj.material.forEach((m) => m.dispose());
+            obj.material.forEach((m) => mats.add(m));
           } else {
-            obj.material.dispose();
+            mats.add(obj.material);
           }
         }
       });
+      geos.forEach((g) => g.dispose());
+      mats.forEach((m) => m.dispose());
       screenTexture.dispose();
       envTexture.dispose();
       renderer.dispose();
