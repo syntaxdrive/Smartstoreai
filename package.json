@@ -14,9 +14,6 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },
-  "overrides": {
-    "iconv-lite": "1.1.0"
-  },
   "dependencies": {
     "@google/genai": "^3.6.1",
     "@supabase/supabase-js": "^2.119.2",
