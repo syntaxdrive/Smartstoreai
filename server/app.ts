@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import {
   canonicalPhoneKey,
   store,
@@ -153,6 +153,24 @@ async function authorizeShopAccess(req: Request, res: Response, shopId: string) 
 
 export function createApiApp() {
   const app = express();
+  for (const method of ['get', 'post', 'patch', 'put', 'delete'] as const) {
+    const original = app[method].bind(app);
+    (app as unknown as Record<string, (...args: unknown[]) => unknown>)[method] = (
+      ...args: unknown[]
+    ) => {
+      if (args.length === 1) {
+        return original(args[0] as string);
+      }
+      const wrappedArgs = args.map((arg) =>
+        typeof arg === 'function'
+          ? (((req, res, next) => {
+              Promise.resolve((arg as RequestHandler)(req, res, next)).catch(next);
+            }) as RequestHandler)
+          : arg
+      );
+      return (original as (...fnArgs: unknown[]) => unknown)(...wrappedArgs);
+    };
+  }
   app.set('trust proxy', 1);
   app.use(
     express.json({
@@ -1785,6 +1803,24 @@ export function createApiApp() {
   // Never fall through unmatched /api/* routes to SPA HTML
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'Not found' });
+  });
+
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('Unhandled API route error:', err);
+    if (res.headersSent) return;
+    const rawMessage = err instanceof Error ? err.message : '';
+    if (
+      rawMessage.includes('Supabase is required for hosted use') ||
+      rawMessage.includes('Supabase schema not ready') ||
+      rawMessage.includes('Supabase is not ready')
+    ) {
+      res.status(503).json({
+        error:
+          'Database connection is not ready yet. Check SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, and your database tables.',
+      });
+      return;
+    }
+    res.status(500).json({ error: 'An unexpected server error occurred.' });
   });
 
   return app;
