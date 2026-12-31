@@ -10,10 +10,10 @@ Configure these values in the deployed server environment:
 
 Configure these public values in the frontend build environment:
 
-- `VITE_SUPABASE_URL`
-- `VITE_SUPABASE_ANON_KEY`
+- `SUPABASE_URL`
+- `SUPABASE_ANON_KEY`
 
-The anon key is designed to be public; never put the service-role key in a `VITE_*` variable. Enable email/password under Supabase Authentication providers. Supabase’s email-confirmation setting controls whether a new seller must verify their address before signing in. Add the deployed app URL and local development URL to Supabase Authentication’s allowed redirect URLs.
+The anon key is designed to be public; never put the service-role key in the frontend build environment. The older `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` names remain supported. Enable email/password under Supabase Authentication providers. Supabase’s email-confirmation setting controls whether a new seller must verify their address before signing in. Add the deployed app URL and local development URL to Supabase Authentication’s allowed redirect URLs.
 
 If n8n is processing WhatsApp messages, also configure `N8N_API_TOKEN` on the app server and store the same token as an n8n credential. Configure the Meta or Twilio webhook secrets required by the provider you select.
 

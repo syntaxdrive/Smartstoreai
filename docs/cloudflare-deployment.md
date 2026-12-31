@@ -28,7 +28,7 @@ Configure the Pages project with:
 - Build output directory: `dist`
 - Root directory: repository root
 
-Set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` as Pages build variables. These are public browser values; do not add the Supabase service-role key or any API/WhatsApp secret as a `VITE_*` variable.
+Set `SUPABASE_URL` and `SUPABASE_ANON_KEY` as Pages build variables. These are public browser values; do not add the Supabase service-role key or any API/WhatsApp secret as a frontend build variable.
 
 If deploying from the command line, build first and run `npm run cf:deploy:pages`. Wrangler will ask for the Pages project name if it is not already configured.
 
