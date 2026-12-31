@@ -49,7 +49,12 @@ async function getAuthenticatedUser(req: Request): Promise<AuthUser | null> {
   const supabase = getSupabaseAdmin();
   if (!supabase) return null;
   const { data, error } = await supabase.auth.getUser(token);
-  if (error || !data.user) return null;
+  if (error || !data.user) {
+    if (error) {
+      console.warn('Supabase auth.getUser failed:', error.message);
+    }
+    return null;
+  }
 
   return {
     id: data.user.id,
@@ -171,13 +176,30 @@ export function createApiApp() {
   });
 
   app.get('/api/auth/me', async (req, res) => {
-    const user = await getAuthenticatedUser(req);
-    if (!user) {
-      res.status(401).json({ error: 'Not signed in.' });
+    if (!isSupabaseConfigured()) {
+      res.status(503).json({
+        error:
+          'Server authentication is not configured yet. Add SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY to the server environment.',
+      });
       return;
     }
-    const shops = await store.getAccessibleShops(user.id);
-    res.json({ user, shops });
+    try {
+      const user = await getAuthenticatedUser(req);
+      if (!user) {
+        res.status(401).json({ error: 'Not signed in.' });
+        return;
+      }
+      const shops = await store.getAccessibleShops(user.id);
+      res.json({ user, shops });
+    } catch (err) {
+      console.error('/api/auth/me error:', err);
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Unable to load your account right now.',
+      });
+    }
   });
 
   // Public waitlist summary (returns aggregate count only — zero PII or user fields)
@@ -319,6 +341,69 @@ export function createApiApp() {
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Waitlist signup failed.';
       res.status(500).json({ error: message });
+    }
+  });
+
+  // Public Contact Us enquiry endpoint
+  app.post('/api/contact', async (req, res) => {
+    try {
+      const {
+        fullName,
+        shopName,
+        email,
+        whatsappNumber,
+        topic,
+        message,
+      } = req.body || {};
+
+      const cleanName = String(fullName || '').trim();
+      const cleanShop = String(shopName || '').trim();
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      const cleanPhone = String(whatsappNumber || '').trim();
+      const cleanTopic = String(topic || 'General enquiry').trim().slice(0, 80);
+      const cleanMessage = String(message || '').trim();
+
+      if (!cleanName || !cleanMessage) {
+        res.status(400).json({ error: 'Please enter your name and a short message.' });
+        return;
+      }
+
+      if (!cleanEmail && !cleanPhone) {
+        res.status(400).json({ error: 'Please provide an email address or WhatsApp number.' });
+        return;
+      }
+
+      if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        res.status(400).json({ error: 'Please enter a valid email address.' });
+        return;
+      }
+
+      if (cleanPhone && cleanPhone.replace(/\D/g, '').length < 8) {
+        res.status(400).json({ error: 'Please enter a valid WhatsApp phone number.' });
+        return;
+      }
+
+      if (cleanMessage.length > 2000) {
+        res.status(400).json({ error: 'Message must be 2,000 characters or fewer.' });
+        return;
+      }
+
+      const referenceId = `SAB-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+      const receivedAt = new Date().toISOString();
+
+      console.info(
+        `[contact] ${referenceId} received (${cleanTopic}) for ${cleanShop || 'retail store'}`
+      );
+
+      res.status(201).json({
+        ok: true,
+        referenceId,
+        receivedAt,
+        topic: cleanTopic,
+      });
+    } catch (err) {
+      const errMessage = err instanceof Error ? err.message : 'Unable to send your message right now.';
+      res.status(500).json({ error: errMessage });
     }
   });
 

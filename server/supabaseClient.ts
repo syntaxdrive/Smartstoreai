@@ -8,8 +8,12 @@ function cleanEnv(val?: string): string {
   return (val || '').trim().replace(/^["']|["']$/g, '').trim();
 }
 
+function getServerSupabaseUrl(): string {
+  return cleanEnv(process.env.SUPABASE_URL) || cleanEnv(process.env.VITE_SUPABASE_URL);
+}
+
 export function isSupabaseConfigured(): boolean {
-  const url = cleanEnv(process.env.SUPABASE_URL);
+  const url = getServerSupabaseUrl();
   const key = cleanEnv(process.env.SUPABASE_SERVICE_ROLE_KEY);
   return Boolean(
     url &&
@@ -23,7 +27,7 @@ export function isSupabaseConfigured(): boolean {
 export function getSupabaseAdmin(): SupabaseClient | null {
   if (!isSupabaseConfigured()) return null;
 
-  const url = cleanEnv(process.env.SUPABASE_URL);
+  const url = getServerSupabaseUrl();
   const key = cleanEnv(process.env.SUPABASE_SERVICE_ROLE_KEY);
   const sig = `${url}::${key.slice(0, 12)}`;
 

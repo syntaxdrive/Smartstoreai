@@ -535,22 +535,20 @@ class SmartStoreRepository {
 
   // ---------- Shops ----------
   public async getAccessibleShops(userId?: string): Promise<Shop[]> {
-    const sb = await this.getActiveSupabase();
-    let shops: Shop[];
+    if (!userId) return [];
 
+    const sb = await this.getActiveSupabase();
     if (sb) {
       const { data, error } = await sb
         .from('shops')
         .select('*')
+        .eq('owner_user_id', userId)
         .order('created_at', { ascending: true });
       if (error) throw new Error(`Could not load shops: ${error.message}`);
-      shops = (data || []).map((r) => rowToShop(r as Record<string, unknown>));
-    } else {
-      shops = [...this.state.shops];
+      return (data || []).map((r) => rowToShop(r as Record<string, unknown>));
     }
 
-    if (!userId) return [];
-    return shops.filter((shop) => shop.ownerUserId === userId);
+    return this.state.shops.filter((shop) => shop.ownerUserId === userId);
   }
 
   public async getShopById(shopId: string): Promise<Shop | undefined> {

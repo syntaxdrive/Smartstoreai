@@ -15,7 +15,7 @@ import type {
   WaitlistJoinResponse,
   WaitlistSummary,
 } from '../types';
-import { getSupabaseAuthClient } from './supabaseAuth';
+import { getSupabaseAuthClient, isSupabaseAuthClientConfigured } from './supabaseAuth';
 
 let inMemoryAuthToken: string | null = null;
 const PENDING_SHOP_SETUP_KEY = 'sabi_pending_shop_setup';
@@ -32,12 +32,30 @@ export interface PendingShopSetup {
   };
 }
 
+async function getActiveAccessToken(): Promise<string | null> {
+  if (inMemoryAuthToken) {
+    return inMemoryAuthToken;
+  }
+  if (!isSupabaseAuthClientConfigured()) {
+    return null;
+  }
+  try {
+    const { data } = await getSupabaseAuthClient().auth.getSession();
+    const token = data.session?.access_token || null;
+    inMemoryAuthToken = token;
+    return token;
+  } catch {
+    return null;
+  }
+}
+
 async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
-  if (inMemoryAuthToken) {
-    headers.Authorization = `Bearer ${inMemoryAuthToken}`;
+  const token = await getActiveAccessToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
   }
   if (options?.headers && typeof options.headers === 'object' && !Array.isArray(options.headers)) {
     Object.assign(headers, options.headers as Record<string, string>);
@@ -101,6 +119,9 @@ export const api = {
       password: payload.password,
     });
     if (error) throw error;
+    if (!data.session?.access_token) {
+      throw new Error('Sign-in did not create an active session. Please verify your email and try again.');
+    }
     inMemoryAuthToken = data.session.access_token;
   },
 
@@ -123,7 +144,8 @@ export const api = {
     try {
       parsed = JSON.parse(value);
     } catch {
-      throw new Error('Saved shop setup is invalid. Please start shop setup again.');
+      window.localStorage.removeItem(PENDING_SHOP_SETUP_KEY);
+      return null;
     }
     if (
       typeof parsed !== 'object' ||
@@ -134,12 +156,14 @@ export const api = {
       typeof parsed.shop !== 'object' ||
       parsed.shop === null
     ) {
-      throw new Error('Saved shop setup is invalid. Please start shop setup again.');
+      window.localStorage.removeItem(PENDING_SHOP_SETUP_KEY);
+      return null;
     }
     const shop = parsed.shop as Record<string, unknown>;
     for (const key of ['name', 'location', 'category', 'whatsappNumber', 'ownerName', 'ownerPhone']) {
       if (typeof shop[key] !== 'string') {
-        throw new Error('Saved shop setup is incomplete. Please start shop setup again.');
+        window.localStorage.removeItem(PENDING_SHOP_SETUP_KEY);
+        return null;
       }
     }
     return {
@@ -183,6 +207,25 @@ export const api = {
     staffCountRange: StaffCountRange;
   }): Promise<WaitlistJoinResponse> {
     return requestJson('/api/waitlist', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  submitContact(payload: {
+    fullName: string;
+    shopName: string;
+    email: string;
+    whatsappNumber: string;
+    topic: string;
+    message: string;
+  }): Promise<{
+    ok: boolean;
+    referenceId: string;
+    receivedAt: string;
+    topic: string;
+  }> {
+    return requestJson('/api/contact', {
       method: 'POST',
       body: JSON.stringify(payload),
     });

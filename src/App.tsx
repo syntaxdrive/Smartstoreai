@@ -75,8 +75,8 @@ export default function App() {
   const [showNewShopModal, setShowNewShopModal] = useState(false);
   const [authModalMode, setAuthModalMode] = useState<'login' | 'register' | null>(null);
   const [externalPrompt, setExternalPrompt] = useState<{ id: number; text: string } | null>(null);
-  const authModalModeRef = useRef(authModalMode);
-  authModalModeRef.current = authModalMode;
+  const authModalSubmittingRef = useRef(false);
+  const authSyncPromiseRef = useRef<Promise<void> | null>(null);
 
   const loadSnapshot = useCallback(async (shopId: string) => {
     setLoading(true);
@@ -101,34 +101,64 @@ export default function App() {
     void loadSnapshot(activeShopId);
   }, [activeShopId, loadSnapshot]);
 
-  const handleAuthenticated = useCallback(async () => {
-    setAuthRestoring(true);
-    try {
-      let session = await api.getMe();
-      let tenantChoices = getTenantChoices(session.shops);
-      const pendingSetup = api.getPendingShopSetup();
-      if (pendingSetup?.email.toLowerCase() === session.user.email.toLowerCase()) {
-        if (tenantChoices.length === 0) {
-          await api.createShop({
-            ...pendingSetup.shop,
-          });
-          session = await api.getMe();
-          tenantChoices = getTenantChoices(session.shops);
-        }
-        api.clearPendingShopSetup();
-      }
-
-      setCurrentUser(session.user);
-      setShops(tenantChoices);
-      const firstShop =
-        tenantChoices.find((shop) => shop.ownerUserId === session.user.id) || tenantChoices[0];
-      setActiveShopId(firstShop?.id || null);
-      setViewMode('dashboard');
-      setAuthModalMode(null);
-      setErrorMsg('');
-    } finally {
-      setAuthRestoring(false);
+  const handleAuthenticated = useCallback(async (options?: { showFullPageLoader?: boolean }) => {
+    if (authSyncPromiseRef.current) {
+      return authSyncPromiseRef.current;
     }
+
+    const showLoader = options?.showFullPageLoader === true;
+    const run = async () => {
+      if (showLoader) {
+        setAuthRestoring(true);
+      }
+      try {
+        let session = await api.getMe();
+        let tenantChoices = getTenantChoices(session.shops);
+        let setupNotice = '';
+
+        const pendingSetup = api.getPendingShopSetup();
+        if (pendingSetup?.email.toLowerCase() === session.user.email.toLowerCase()) {
+          if (tenantChoices.length === 0) {
+            try {
+              await api.createShop({
+                ...pendingSetup.shop,
+              });
+              session = await api.getMe();
+              tenantChoices = getTenantChoices(session.shops);
+            } catch (err) {
+              setupNotice =
+                err instanceof Error
+                  ? `Signed in, but we could not finish creating your first shop automatically: ${err.message}`
+                  : 'Signed in, but we could not finish creating your first shop automatically.';
+            }
+          }
+          if (!setupNotice) {
+            api.clearPendingShopSetup();
+          }
+        }
+
+        setCurrentUser(session.user);
+        setShops(tenantChoices);
+        const firstShop =
+          tenantChoices.find((shop) => shop.ownerUserId === session.user.id) || tenantChoices[0];
+        setActiveShopId(firstShop?.id || null);
+        setViewMode('dashboard');
+        setAuthModalMode(null);
+        setErrorMsg(setupNotice);
+        if (typeof window !== 'undefined') {
+          window.scrollTo({ top: 0 });
+        }
+      } finally {
+        if (showLoader) {
+          setAuthRestoring(false);
+        }
+        authSyncPromiseRef.current = null;
+      }
+    };
+
+    const promise = run();
+    authSyncPromiseRef.current = promise;
+    return promise;
   }, []);
 
   useEffect(() => {
@@ -136,17 +166,18 @@ export default function App() {
       const subscription = api.subscribeAuthChanges((event, signedIn) => {
         if (event === 'INITIAL_SESSION') {
           if (signedIn) {
-            void handleAuthenticated().catch((err: unknown) => {
+            void handleAuthenticated({ showFullPageLoader: true }).catch((err: unknown) => {
               setErrorMsg(err instanceof Error ? err.message : 'Could not restore your account.');
             });
           } else {
             setAuthRestoring(false);
           }
-        } else if (event === 'SIGNED_IN' && signedIn && !authModalModeRef.current) {
+        } else if (event === 'SIGNED_IN' && signedIn && !authModalSubmittingRef.current) {
           void handleAuthenticated().catch((err: unknown) => {
             setErrorMsg(err instanceof Error ? err.message : 'Could not load your account.');
           });
         } else if (event === 'SIGNED_OUT') {
+          authSyncPromiseRef.current = null;
           setCurrentUser(null);
           setShops([]);
           setSnapshot(null);
@@ -220,9 +251,17 @@ export default function App() {
         {errorMsg && (
           <div
             role="alert"
-            className="fixed left-1/2 top-4 z-40 w-[min(92vw,40rem)] -translate-x-1/2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 shadow"
+            className="fixed bottom-4 left-1/2 z-40 w-[min(92vw,36rem)] -translate-x-1/2 rounded-xl border border-amber-300/60 bg-amber-50 px-4 py-3 text-xs sm:text-sm text-amber-950 shadow-lg flex items-center justify-between gap-3"
           >
-            {errorMsg}
+            <span>{errorMsg}</span>
+            <button
+              type="button"
+              onClick={() => setErrorMsg('')}
+              aria-label="Dismiss notice"
+              className="p-1 text-amber-800 hover:text-amber-950 rounded cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
         )}
         <LandingPage
@@ -232,8 +271,14 @@ export default function App() {
         {authModalMode && (
           <AuthModal
             initialMode={authModalMode}
-            onClose={() => setAuthModalMode(null)}
-            onAuthenticated={handleAuthenticated}
+            onClose={() => {
+              authModalSubmittingRef.current = false;
+              setAuthModalMode(null);
+            }}
+            onAuthenticated={() => handleAuthenticated()}
+            onSubmittingChange={(busy) => {
+              authModalSubmittingRef.current = busy;
+            }}
           />
         )}
       </>
@@ -241,11 +286,11 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col lg:flex-row">
+    <div className="min-h-screen bg-canvas-soft text-pine-900 flex flex-col lg:flex-row">
       {/* Desktop Left Sidebar */}
-      <aside className="hidden lg:flex lg:w-60 lg:flex-col lg:fixed lg:inset-y-0 bg-white border-r border-slate-200 z-30">
-        <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2">
-          <span className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap">
+      <aside className="hidden lg:flex lg:w-60 lg:flex-col lg:fixed lg:inset-y-0 bg-pine-900 text-white z-30">
+        <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between gap-2">
+          <span className="text-lg font-bold tracking-tight text-white whitespace-nowrap">
             Sabi AI
           </span>
           {currentUser ? (
@@ -253,7 +298,7 @@ export default function App() {
               type="button"
               onClick={() => void handleSignOut()}
               title="Sign out"
-              className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-slate-900 cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-white/65 hover:text-white cursor-pointer whitespace-nowrap"
             >
               <LogOut className="w-3.5 h-3.5" />
               Sign out
@@ -262,7 +307,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setAuthModalMode('login')}
-              className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 hover:text-emerald-800 cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center gap-1 text-[11px] font-semibold text-lime-brand hover:text-lime-hover cursor-pointer whitespace-nowrap"
             >
               <LogIn className="w-3.5 h-3.5" />
               Sign in
@@ -271,15 +316,15 @@ export default function App() {
         </div>
 
         {/* Multi-Tenant Shop Switcher */}
-        <div className="px-4 py-4 border-b border-slate-200 space-y-2">
+        <div className="px-4 py-4 border-b border-white/10 space-y-2">
           <div className="flex items-center justify-between">
-            <label htmlFor="shop-select" className="text-[11px] font-medium text-slate-500">
+            <label htmlFor="shop-select" className="text-[11px] font-medium text-white/60">
               Active shop tenant
             </label>
             <button
               type="button"
               onClick={() => setShowNewShopModal(true)}
-              className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-emerald-700 hover:text-emerald-800 cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-lime-brand hover:text-lime-hover cursor-pointer whitespace-nowrap"
             >
               <Plus className="w-3 h-3" />
               New shop
@@ -290,17 +335,17 @@ export default function App() {
               id="shop-select"
               value={activeShopId || ''}
               onChange={(e) => setActiveShopId(e.target.value)}
-              className="w-full text-xs font-medium text-slate-900 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-2 focus:outline-none focus:border-emerald-600"
+              className="w-full text-xs font-medium text-white bg-pine-800 border border-white/15 rounded-lg px-2.5 py-2 focus:outline-none focus:border-lime-brand"
             >
               {shops.map((s) => (
-                <option key={s.id} value={s.id}>
+                <option key={s.id} value={s.id} className="text-pine-900 bg-white">
                   {s.name}
                 </option>
               ))}
             </select>
           </div>
           {snapshot && (
-            <p className="text-[11px] text-slate-500 truncate">
+            <p className="text-[11px] text-white/60 truncate">
               {snapshot.shop.location}
             </p>
           )}
@@ -318,11 +363,11 @@ export default function App() {
                 onClick={() => setActiveTab(item.id)}
                 className={`w-full flex items-center gap-2.5 px-3 py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
                   active
-                    ? 'bg-emerald-50 text-emerald-800'
-                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                    ? 'bg-lime-brand text-pine-900 font-semibold'
+                    : 'text-white/75 hover:bg-white/10 hover:text-white'
                 }`}
               >
-                <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-emerald-700' : 'text-slate-400'}`} />
+                <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-pine-900' : 'text-white/50'}`} />
                 <span className="truncate">{item.label}</span>
               </button>
             );
@@ -330,10 +375,10 @@ export default function App() {
         </nav>
 
         {/* Owner Account Footer */}
-        <div className="px-4 py-3.5 border-t border-slate-200 text-xs text-slate-500 space-y-2.5">
+        <div className="px-4 py-3.5 border-t border-white/10 text-xs text-white/60 space-y-2.5">
           {snapshot && (
             <div>
-              <p className="font-medium text-slate-700 truncate">{actorName}</p>
+              <p className="font-medium text-white truncate">{actorName}</p>
               <p>Free pilot · Private shop</p>
             </div>
           )}
@@ -341,7 +386,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setAuthModalMode('register')}
-              className="w-full py-1.5 px-3 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+              className="w-full py-2 px-3 text-xs font-semibold text-pine-900 bg-lime-brand rounded-lg hover:bg-lime-hover cursor-pointer whitespace-nowrap"
             >
               Save my private shop
             </button>
@@ -349,7 +394,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => switchViewMode('landing')}
-            className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 hover:text-emerald-800 cursor-pointer whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-mint-brand hover:text-lime-brand cursor-pointer whitespace-nowrap"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
             Back to home page
@@ -688,8 +733,14 @@ export default function App() {
       {authModalMode && (
         <AuthModal
           initialMode={authModalMode}
-          onClose={() => setAuthModalMode(null)}
-          onAuthenticated={handleAuthenticated}
+          onClose={() => {
+            authModalSubmittingRef.current = false;
+            setAuthModalMode(null);
+          }}
+          onAuthenticated={() => handleAuthenticated()}
+          onSubmittingChange={(busy) => {
+            authModalSubmittingRef.current = busy;
+          }}
         />
       )}
     </div>
